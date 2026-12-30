@@ -56,6 +56,13 @@ pub struct ImportReport {
     pub files: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TlsClientCert {
+    pub cert_path: Option<String>,
+    pub key_path: Option<String>,
+    pub ca_path: Option<String>,
+}
+
 fn sanitize_slug(raw: &str) -> String {
     let clean: String = raw
         .trim()
@@ -159,12 +166,45 @@ pub fn normalize_url(raw: &str) -> String {
 }
 
 pub fn resolve_env_vars(text: &str, env_map: &BTreeMap<String, String>) -> String {
+    let empty_vault = BTreeMap::new();
+    resolve_env_vars_full(text, env_map, &empty_vault)
+}
+
+pub fn resolve_env_vars_full(
+    text: &str,
+    env_map: &BTreeMap<String, String>,
+    vault_map: &BTreeMap<String, String>,
+) -> String {
     let mut out = text.to_string();
     for (k, v) in env_map {
         let pat = format!("{{{{{k}}}}}");
         out = out.replace(&pat, v);
     }
-    out
+    for (k, v) in vault_map {
+        let pat = format!("{{{{vault:{k}}}}}");
+        out = out.replace(&pat, v);
+    }
+    // Resolve ${OS_ENV_VAR} placeholders
+    let mut final_out = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(pos) = rest.find("${") {
+        final_out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        if let Some(end) = after.find('}') {
+            let var_name = after[..end].trim();
+            if !var_name.is_empty() && var_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                if let Ok(val) = std::env::var(var_name) {
+                    final_out.push_str(&val);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        final_out.push_str("${");
+        rest = after;
+    }
+    final_out.push_str(rest);
+    final_out
 }
 
 pub fn parse_env_json(json_str: &str) -> BTreeMap<String, String> {
@@ -355,6 +395,16 @@ pub fn send_http_request(
     headers: &[(String, String, bool)],
     body: &str,
 ) -> Result<HttpResponse, String> {
+    send_http_request_with_tls(method, raw_url, headers, body, None)
+}
+
+pub fn send_http_request_with_tls(
+    method: &str,
+    raw_url: &str,
+    headers: &[(String, String, bool)],
+    body: &str,
+    tls: Option<&TlsClientCert>,
+) -> Result<HttpResponse, String> {
     let url = normalize_url(raw_url);
     if is_forbidden_ssrf_url(&url) {
         return Err(format!("SSRF guard blocked forbidden target URL `{url}`"));
@@ -470,6 +520,17 @@ pub fn send_http_request(
         let clean = format!("{k}: {v}").replace(['"', '\r', '\n'], "");
         cfg.push_str(&format!("header = \"{clean}\"\n"));
     }
+    if let Some(t) = tls {
+        if let Some(ref c) = t.cert_path {
+            cfg.push_str(&format!("cert = \"{}\"\n", c.replace('"', "")));
+        }
+        if let Some(ref k) = t.key_path {
+            cfg.push_str(&format!("key = \"{}\"\n", k.replace('"', "")));
+        }
+        if let Some(ref ca) = t.ca_path {
+            cfg.push_str(&format!("cacert = \"{}\"\n", ca.replace('"', "")));
+        }
+    }
     if !body.is_empty() {
         cfg.push_str(&format!(
             "data-raw = \"{}\"\n",
@@ -524,6 +585,51 @@ pub fn send_http_request(
         body: body_str,
         pretty_body,
     })
+}
+
+fn form_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn fetch_oauth2_client_credentials(
+    token_url: &str,
+    client_id: &str,
+    client_secret: &str,
+    scope: &str,
+    tls: Option<&TlsClientCert>,
+) -> Result<String, String> {
+    let mut form = format!(
+        "grant_type=client_credentials&client_id={}&client_secret={}",
+        form_escape(client_id),
+        form_escape(client_secret)
+    );
+    if !scope.trim().is_empty() {
+        form.push_str(&format!("&scope={}", form_escape(scope.trim())));
+    }
+    let hdrs = vec![
+        ("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string(), true),
+        ("Accept".to_string(), "application/json".to_string(), true),
+    ];
+    let resp = send_http_request_with_tls("POST", token_url, &hdrs, &form, tls)?;
+    if resp.status >= 400 {
+        return Err(format!("OAuth token endpoint returned HTTP {}: {}", resp.status, resp.body));
+    }
+    let mut cur = JsonCursor { b: resp.body.as_bytes(), i: 0 };
+    let val = cur.parse_val()?;
+    val.get("access_token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "OAuth response missing `access_token`".to_string())
 }
 
 pub fn assert_response(resp: &HttpResponse, expected_status: u16, expected_substr: &str) -> Result<(), String> {
@@ -1087,37 +1193,109 @@ pub fn serve_postman_mcp_stdio(workspace_dir: &Path) -> i32 {
 }
 
 // ============================================================================
-// Ultra-Lightweight Local Web GUI Server (`korus postman ui`)
+// Ultra-Lightweight Interactive Enterprise Web UI (`korpost ui`)
 // ============================================================================
 
-fn render_postman_ui_html(saved: &[SavedHttpRequest]) -> String {
-    let mut items_html = String::new();
-    for r in saved {
-        items_html.push_str(&format!(
-            "<li data-name=\"{}\"><b>{}</b> {} <span>{}</span></li>",
-            r.name.replace('"', ""),
-            r.method,
-            r.name,
-            r.url.replace('<', "")
-        ));
+fn json_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            other => out.push(other),
+        }
     }
-    let mut h = String::from("<!doctype html><html><head><meta charset=\"utf-8\">");
-    h.push_str("<title>KorPost API Client</title>");
-    h.push_str("<style>\n");
-    h.push_str("  body { font-family: sans-serif; margin: 0; display: flex; }\n");
-    h.push_str("  aside { width: 250px; background: #111827; color: #f3f4f6; }\n");
-    h.push_str("  main { flex: 1; padding: 16px; display: flex; flex-direction: column; }\n");
-    h.push_str("  pre { flex: 1; background: #0f172a; color: #e2e8f0; padding: 12px; }\n");
-    h.push_str("</style>\n");
-    h.push_str("</head><body><aside><h3>KorPost</h3><ul>");
-    h.push_str(&items_html);
-    h.push_str("</ul></aside><main><form method=\"POST\" action=\"/api/send\">");
-    h.push_str("<select name=\"method\"><option>GET</option><option>POST</option>");
-    h.push_str("<option>PUT</option><option>DELETE</option></select> ");
-    h.push_str("<input name=\"url\" size=\"48\" placeholder=\"https://api.github.com\"/> ");
-    h.push_str("<button type=\"submit\">Send</button><br/><br/>");
-    h.push_str("<textarea name=\"body\" rows=\"6\" cols=\"70\" placeholder=\"{}\"></textarea>");
-    h.push_str("</form><pre id=\"out\">Ready (Korus Native Engine)</pre></main></body></html>");
+    out
+}
+
+fn render_postman_ui_html(_saved: &[SavedHttpRequest]) -> String {
+    let mut h = String::from(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>KorPost API Client</title><style>\n\
+*{box-sizing:border-box}body{margin:0;height:100vh;display:flex;font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;overflow:hidden}\n\
+aside{width:270px;background:#111827;border-right:1px solid #1f2937;display:flex;flex-direction:column}\n\
+.brand{padding:14px 16px;border-bottom:1px solid #1f2937;display:flex;justify-content:space-between;align-items:center}\n\
+.brand b{font-size:15px;color:#38bdf8}.badge{font-size:11px;background:#0f172a;border:1px solid #334155;padding:2px 7px;border-radius:99px;color:#94a3b8}\n\
+.side-ctl{padding:10px;display:flex;gap:6px;border-bottom:1px solid #1f2937}\n\
+input,select,textarea,button{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 9px;font-size:13px}\n\
+textarea,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}\n\
+button{cursor:pointer;font-weight:600}button.primary{background:#0284c7;border-color:#0284c7;color:#fff}\n\
+button.primary:hover{background:#0369a1}button:hover{border-color:#64748b}\n\
+#req-list{list-style:none;margin:0;padding:6px;overflow-y:auto;flex:1}\n\
+#req-list li{padding:8px 10px;border-radius:6px;cursor:pointer;margin-bottom:4px;border:1px solid transparent;display:flex;flex-direction:column;gap:2px}\n\
+#req-list li:hover{background:#1e293b;border-color:#334155}\n\
+.mtag{font-size:10px;font-weight:700;padding:1px 5px;border-radius:4px;margin-right:6px;background:#1e293b;color:#34d399}\n\
+main{flex:1;display:flex;flex-direction:column;padding:14px;gap:10px;min-width:0}\n\
+.bar{display:flex;gap:8px;align-items:center}\n\
+.url-in{flex:1}\n\
+.tabs{display:flex;gap:6px;border-bottom:1px solid #1f2937;padding-bottom:6px}\n\
+.tab{background:transparent;border:1px solid transparent;color:#94a3b8;padding:5px 10px}\n\
+.tab.active{background:#1e293b;border-color:#334155;color:#f8fafc}\n\
+.pane{display:none;flex-direction:column;gap:8px}.pane.active{display:flex}\n\
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}\n\
+.resp-head{display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:#111827;border:1px solid #1f2937;border-radius:6px}\n\
+pre{flex:1;margin:0;background:#020617;border:1px solid #1f2937;border-radius:6px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-word}\n\
+.hide{display:none}\n\
+</style></head><body>\n",
+    );
+    h.push_str(
+        "<aside><div class=\"brand\"><b>KorPost</b><span class=\"badge\">Pure-Rust &lt;2MB</span></div>\n\
+<div class=\"side-ctl\"><input id=\"filter\" placeholder=\"Filter saved...\" style=\"flex:1\"/>\n\
+<button type=\"button\" id=\"btn-new\">+ New</button></div><ul id=\"req-list\"></ul></aside>\n\
+<main><form id=\"req-form\" method=\"POST\" action=\"/api/send\" class=\"bar\">\n\
+<select id=\"method\" name=\"method\"><option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option><option>DELETE</option><option>HEAD</option></select>\n\
+<input id=\"url\" name=\"url\" class=\"url-in\" placeholder=\"https://api.github.com or http://{{host}}/v1/health\"/>\n\
+<input id=\"req-name\" placeholder=\"save_name\" style=\"width:130px\"/>\n\
+<button type=\"button\" id=\"btn-save\">Save</button>\n\
+<button type=\"submit\" class=\"primary\">Send</button></form>\n",
+    );
+    h.push_str(
+        "<div class=\"tabs\"><button type=\"button\" class=\"tab active\" data-t=\"body\">Body</button>\n\
+<button type=\"button\" class=\"tab\" data-t=\"headers\">Headers</button>\n\
+<button type=\"button\" class=\"tab\" data-t=\"auth\">Auth (JWT/Basic/HMAC)</button>\n\
+<button type=\"button\" class=\"tab\" data-t=\"env\">Env &amp; Vault</button>\n\
+<button type=\"button\" class=\"tab\" data-t=\"jwt\">JWT Inspector</button></div>\n",
+    );
+    h.push_str(
+        "<div id=\"p-body\" class=\"pane active\"><div class=\"row\"><button type=\"button\" id=\"btn-pretty\">Pretty JSON</button><span class=\"badge\">JSON / Raw Body</span></div>\n\
+<textarea id=\"body\" name=\"body\" rows=\"6\" placeholder=\"{\\\"hello\\\":\\\"korpost\\\"}\"></textarea></div>\n\
+<div id=\"p-headers\" class=\"pane\"><textarea id=\"headers\" rows=\"6\" placeholder=\"Accept: application/json\nX-App: KorPost\"></textarea></div>\n\
+<div id=\"p-auth\" class=\"pane\"><div class=\"row\">\n\
+<select id=\"auth-type\"><option value=\"none\">No Auth</option><option value=\"bearer\">Bearer Token</option><option value=\"basic\">Basic (user:pass)</option><option value=\"jwt\">JWT HS256 Mint</option><option value=\"hmac\">HMAC-SHA256 Sign</option></select>\n\
+<input id=\"auth-val\" placeholder=\"Token / user:pass / Secret\" style=\"flex:1\"/>\n\
+<input id=\"auth-extra\" placeholder=\"JWT claims JSON e.g. {&quot;sub&quot;:&quot;api&quot;}\" style=\"flex:1\"/></div></div>\n\
+<div id=\"p-env\" class=\"pane\"><div class=\"row\"><span class=\"badge\" id=\"vault-info\">Vault keys: click Refresh</span><button type=\"button\" id=\"btn-vkeys\">Refresh Vault Keys</button></div>\n\
+<textarea id=\"env-json\" rows=\"5\" placeholder=\"{&quot;host&quot;:&quot;127.0.0.1:8080&quot;}\"></textarea></div>\n\
+<div id=\"p-jwt\" class=\"pane\"><div class=\"row\"><input id=\"jwt-in\" placeholder=\"Paste JWT token (header.payload.sig)\" style=\"flex:1\"/><button type=\"button\" id=\"btn-jwt-dec\">Decode JWT</button></div></div>\n",
+    );
+    h.push_str(
+        "<div class=\"resp-head\"><span id=\"meta\">Ready (KorPost Enterprise Engine)</span>\n\
+<div class=\"row\"><button type=\"button\" id=\"r-body-tab\">Body</button><button type=\"button\" id=\"r-hdr-tab\">Headers</button></div></div>\n\
+<pre id=\"out\">Select a saved request on the left or send a request above.</pre></main>\n",
+    );
+    h.push_str(
+        "<script>\n\
+var lastResp={body:'Ready (KorPost Enterprise Engine)',headers:''},allReqs=[];\n\
+function q(id){return document.getElementById(id);}\n\
+function encForm(obj){return Object.keys(obj).map(function(k){return encodeURIComponent(k)+'='+encodeURIComponent(obj[k]||'');}).join('&');}\n\
+document.querySelectorAll('.tab').forEach(function(b){b.onclick=function(){document.querySelectorAll('.tab,.pane').forEach(function(el){el.classList.remove('active');});b.classList.add('active');q('p-'+b.dataset.t).classList.add('active');};});\n\
+function renderList(){var flt=(q('filter').value||'').toLowerCase(),ul=q('req-list');ul.replaceChildren();allReqs.filter(function(r){return r.name.toLowerCase().indexOf(flt)>=0||r.url.toLowerCase().indexOf(flt)>=0;}).forEach(function(r){var li=document.createElement('li');var top=document.createElement('div');var sp=document.createElement('span');sp.className='mtag';sp.textContent=r.method;var nm=document.createElement('strong');nm.textContent=r.name;var u=document.createElement('small');u.style.color='#94a3b8';u.textContent=r.url;top.appendChild(sp);top.appendChild(nm);li.appendChild(top);li.appendChild(u);li.onclick=function(){loadReq(r.name);};ul.appendChild(li);});}\n\
+function refreshReqs(){fetch('/api/requests').then(function(r){return r.json();}).then(function(d){allReqs=d||[];renderList();});}\n\
+function loadReq(name){fetch('/api/load?name='+encodeURIComponent(name)).then(function(r){return r.json();}).then(function(d){q('req-name').value=d.name||'';q('method').value=d.method||'GET';q('url').value=d.url||'';q('headers').value=d.headers||'';q('body').value=d.body||'';q('meta').textContent='Loaded: '+(d.name||'');});}\n\
+q('filter').oninput=renderList;\n\
+q('btn-new').onclick=function(){q('req-name').value='';q('method').value='GET';q('url').value='';q('headers').value='';q('body').value='';q('meta').textContent='New Request';};\n\
+q('btn-pretty').onclick=function(){try{q('body').value=JSON.stringify(JSON.parse(q('body').value),null,2);}catch(e){}};\n\
+q('r-body-tab').onclick=function(){q('out').textContent=lastResp.body;};q('r-hdr-tab').onclick=function(){q('out').textContent=lastResp.headers||'(no headers)';};\n\
+q('btn-save').onclick=function(){var nm=q('req-name').value.trim()||'untitled';fetch('/api/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:encForm({name:nm,method:q('method').value,url:q('url').value,headers:q('headers').value,body:q('body').value})}).then(function(r){return r.text();}).then(function(t){q('meta').textContent=t;refreshReqs();});};\n\
+q('btn-vkeys').onclick=function(){fetch('/api/vault-keys').then(function(r){return r.json();}).then(function(d){q('vault-info').textContent='Vault keys: '+(d.keys&&d.keys.length?d.keys.join(', '):(d.note||'none'));});};\n\
+q('btn-jwt-dec').onclick=function(){fetch('/api/jwt-decode',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:encForm({token:q('jwt-in').value})}).then(function(r){return r.text();}).then(function(t){q('out').textContent=t;});};\n\
+q('req-form').onsubmit=function(ev){ev.preventDefault();q('meta').textContent='Sending...';fetch('/api/send',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:encForm({method:q('method').value,url:q('url').value,headers:q('headers').value,body:q('body').value,auth_type:q('auth-type').value,auth_val:q('auth-val').value,auth_extra:q('auth-extra').value,env_json:q('env-json').value})}).then(function(r){if(!r.ok)return r.text().then(function(e){throw new Error(e);});return r.json();}).then(function(d){lastResp.body=d.body||'';lastResp.headers=d.headers||'';q('meta').textContent='HTTP '+d.status+' | '+d.ms+' ms | '+d.bytes+' bytes'+(d.audit?' | audit:'+d.audit.slice(0,12):'');q('out').textContent=lastResp.body;}).catch(function(e){q('meta').textContent='Error';q('out').textContent=String(e);});};\n\
+refreshReqs();\n\
+</script></body></html>",
+    );
     h
 }
 
@@ -1141,6 +1319,30 @@ fn decode_form_component(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+fn parse_form_kv(body: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for pair in body.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(decode_form_component(k), decode_form_component(v));
+        }
+    }
+    map
+}
+
+fn parse_header_lines(raw: &str) -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            out.push((k.trim().to_string(), v.trim().to_string(), true));
+        }
+    }
+    out
+}
+
 fn write_ui_http_resp(stream: &mut TcpStream, status: &str, ctype: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1151,9 +1353,20 @@ fn write_ui_http_resp(stream: &mut TcpStream, status: &str, ctype: &str, body: &
     let _ = stream.flush();
 }
 
+#[allow(dead_code)]
 pub fn serve_postman_ui(
     workspace_dir: &Path,
     listen_addr: &str,
+    on_listen: Option<Arc<Mutex<Option<String>>>>,
+) -> Result<(), String> {
+    serve_postman_ui_with_security(workspace_dir, listen_addr, None, None, on_listen)
+}
+
+pub fn serve_postman_ui_with_security(
+    workspace_dir: &Path,
+    listen_addr: &str,
+    vault_key: Option<String>,
+    audit_log: Option<PathBuf>,
     on_listen: Option<Arc<Mutex<Option<String>>>>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(listen_addr)
@@ -1170,11 +1383,15 @@ pub fn serve_postman_ui(
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let ws_root = workspace_dir.to_path_buf();
+    let vkey_arc = Arc::new(vault_key);
+    let audit_arc = Arc::new(audit_log);
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let sd = Arc::clone(&shutdown);
                 let ws_d = ws_root.clone();
+                let vk = Arc::clone(&vkey_arc);
+                let aud = Arc::clone(&audit_arc);
                 std::thread::spawn(move || {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -1189,6 +1406,7 @@ pub fn serve_postman_ui(
                     let mut parts = req_line.split_whitespace();
                     let method = parts.next().unwrap_or("GET");
                     let target = parts.next().unwrap_or("/");
+                    let (path_only, query_str) = target.split_once('?').unwrap_or((target, ""));
                     let mut clen = 0usize;
                     loop {
                         let mut hdr = String::new();
@@ -1207,7 +1425,7 @@ pub fn serve_postman_ui(
                     }
                     let body = String::from_utf8_lossy(&buf).to_string();
 
-                    if method == "GET" && target == "/" {
+                    if method == "GET" && path_only == "/" {
                         let saved = list_http_requests(&ws_d).unwrap_or_default();
                         write_ui_http_resp(
                             &mut stream,
@@ -1215,16 +1433,16 @@ pub fn serve_postman_ui(
                             "text/html; charset=utf-8",
                             &render_postman_ui_html(&saved),
                         );
-                    } else if method == "GET" && target == "/api/requests" {
+                    } else if method == "GET" && path_only == "/api/requests" {
                         let saved = list_http_requests(&ws_d).unwrap_or_default();
                         let items: Vec<String> = saved
                             .iter()
                             .map(|r| {
                                 format!(
                                     "{{\"name\":\"{}\",\"method\":\"{}\",\"url\":\"{}\"}}",
-                                    r.name,
-                                    r.method,
-                                    r.url.replace('"', "")
+                                    json_esc(&r.name),
+                                    json_esc(&r.method),
+                                    json_esc(&r.url)
                                 )
                             })
                             .collect();
@@ -1234,31 +1452,147 @@ pub fn serve_postman_ui(
                             "application/json",
                             &format!("[{}]", items.join(",")),
                         );
-                    } else if method == "POST" && target == "/api/send" {
-                        let mut m = "GET".to_string();
-                        let mut u = String::new();
-                        let mut b = String::new();
-                        for pair in body.split('&') {
-                            if let Some((k, v)) = pair.split_once('=') {
-                                match k {
-                                    "method" => m = decode_form_component(v),
-                                    "url" => u = decode_form_component(v),
-                                    "body" => b = decode_form_component(v),
-                                    _ => {}
+                    } else if method == "GET" && path_only == "/api/load" {
+                        let qmap = parse_form_kv(query_str);
+                        let name = qmap.get("name").map(|s| s.as_str()).unwrap_or("");
+                        match load_http_request(&ws_d, name) {
+                            Ok(req) => {
+                                let safe = redact_request_for_mcp(&req);
+                                let hdr_s = safe
+                                    .headers
+                                    .iter()
+                                    .filter(|(_, _, en)| *en)
+                                    .map(|(k, v, _)| format!("{k}: {v}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let j = format!(
+                                    "{{\"name\":\"{}\",\"method\":\"{}\",\"url\":\"{}\",\"headers\":\"{}\",\"body\":\"{}\"}}",
+                                    json_esc(&safe.name),
+                                    json_esc(&safe.method),
+                                    json_esc(&safe.url),
+                                    json_esc(&hdr_s),
+                                    json_esc(&safe.body)
+                                );
+                                write_ui_http_resp(&mut stream, "200 OK", "application/json", &j);
+                            }
+                            Err(e) => write_ui_http_resp(&mut stream, "404 Not Found", "text/plain", &e),
+                        }
+                    } else if method == "POST" && path_only == "/api/save" {
+                        let form = parse_form_kv(&body);
+                        let req = SavedHttpRequest {
+                            name: form.get("name").cloned().unwrap_or_else(|| "untitled".into()),
+                            method: form.get("method").cloned().unwrap_or_else(|| "GET".into()),
+                            url: form.get("url").cloned().unwrap_or_default(),
+                            headers: parse_header_lines(form.get("headers").map(|s| s.as_str()).unwrap_or("")),
+                            body: form.get("body").cloned().unwrap_or_default(),
+                        };
+                        match save_http_request(&ws_d, &req) {
+                            Ok(p) => write_ui_http_resp(
+                                &mut stream,
+                                "200 OK",
+                                "text/plain",
+                                &format!("Saved {}", p.file_name().and_then(|n| n.to_str()).unwrap_or("")),
+                            ),
+                            Err(e) => write_ui_http_resp(&mut stream, "400 Bad Request", "text/plain", &e),
+                        }
+                    } else if method == "GET" && path_only == "/api/vault-keys" {
+                        let eff_key = vk
+                            .as_deref()
+                            .map(|s| s.to_string())
+                            .or_else(|| std::env::var("KORPOST_VAULT_KEY").ok())
+                            .unwrap_or_default();
+                        if eff_key.is_empty() {
+                            write_ui_http_resp(
+                                &mut stream,
+                                "200 OK",
+                                "application/json",
+                                "{\"keys\":[],\"note\":\"unlock via --vault-key or KORPOST_VAULT_KEY\"}",
+                            );
+                        } else {
+                            match crate::security::vault_list(&ws_d, &eff_key) {
+                                Ok(keys) => {
+                                    let ks = keys.iter().map(|k| format!("\"{}\"", json_esc(k))).collect::<Vec<_>>().join(",");
+                                    write_ui_http_resp(&mut stream, "200 OK", "application/json", &format!("{{\"keys\":[{ks}]}}"));
                                 }
+                                Err(e) => write_ui_http_resp(&mut stream, "200 OK", "application/json", &format!("{{\"keys\":[],\"note\":\"{}\"}}", json_esc(&e))),
                             }
                         }
-                        match send_http_request(&m, &u, &[], &b) {
+                    } else if method == "POST" && path_only == "/api/jwt-decode" {
+                        let form = parse_form_kv(&body);
+                        let tok = form.get("token").map(|s| s.as_str()).unwrap_or("");
+                        match crate::security::jwt_decode(tok) {
+                            Ok(dec) => {
+                                let out = format!(
+                                    "HEADER:\n{}\n\nPAYLOAD:\n{}\n\nSIGNATURE:\n{}",
+                                    pretty_json(&dec.header_json),
+                                    pretty_json(&dec.payload_json),
+                                    dec.sig_b64
+                                );
+                                write_ui_http_resp(&mut stream, "200 OK", "text/plain", &out);
+                            }
+                            Err(e) => write_ui_http_resp(&mut stream, "400 Bad Request", "text/plain", &e),
+                        }
+                    } else if method == "POST" && path_only == "/api/send" {
+                        let form = parse_form_kv(&body);
+                        let m = form.get("method").cloned().unwrap_or_else(|| "GET".into());
+                        let mut u = form.get("url").cloned().unwrap_or_default();
+                        let mut b = form.get("body").cloned().unwrap_or_default();
+                        let mut hdrs = parse_header_lines(form.get("headers").map(|s| s.as_str()).unwrap_or(""));
+                        let env_map = parse_env_json(form.get("env_json").map(|s| s.as_str()).unwrap_or(""));
+                        let eff_key = vk
+                            .as_deref()
+                            .map(|s| s.to_string())
+                            .or_else(|| std::env::var("KORPOST_VAULT_KEY").ok())
+                            .unwrap_or_default();
+                        let vmap = if eff_key.is_empty() {
+                            BTreeMap::new()
+                        } else {
+                            crate::security::vault_load_map(&ws_d, &eff_key).unwrap_or_default()
+                        };
+                        u = resolve_env_vars_full(&u, &env_map, &vmap);
+                        b = resolve_env_vars_full(&b, &env_map, &vmap);
+                        for (_, val, _) in &mut hdrs {
+                            *val = resolve_env_vars_full(val, &env_map, &vmap);
+                        }
+                        let atype = form.get("auth_type").map(|s| s.as_str()).unwrap_or("none");
+                        let aval = form.get("auth_val").map(|s| s.as_str()).unwrap_or("");
+                        let aextra = form.get("auth_extra").map(|s| s.as_str()).unwrap_or("");
+                        match atype {
+                            "bearer" if !aval.is_empty() => {
+                                hdrs.push(("Authorization".into(), format!("Bearer {aval}"), true));
+                            }
+                            "basic" if !aval.is_empty() => {
+                                hdrs.push(("Authorization".into(), crate::security::basic_auth_header(aval), true));
+                            }
+                            "jwt" if !aval.is_empty() => {
+                                let claims = if aextra.trim().is_empty() { "{\"sub\":\"korpost-ui\"}" } else { aextra };
+                                if let Ok(tok) = crate::security::jwt_mint(claims, aval, 3600) {
+                                    hdrs.push(("Authorization".into(), format!("Bearer {tok}"), true));
+                                }
+                            }
+                            "hmac" if !aval.is_empty() => {
+                                let (ts, sig) = crate::security::sign_hmac_request(&m, &u, &b, aval);
+                                hdrs.push(("X-Timestamp".into(), ts, true));
+                                hdrs.push(("X-Signature-256".into(), sig, true));
+                            }
+                            _ => {}
+                        }
+                        match send_http_request(&m, &u, &hdrs, &b) {
                             Ok(resp) => {
+                                let audit_hash = if let Some(ref ap) = *aud {
+                                    crate::security::append_audit_entry(ap, &m, &u, resp.status, resp.elapsed_ms, resp.size_bytes, None).unwrap_or_default()
+                                } else {
+                                    String::new()
+                                };
+                                let resp_hdrs = resp.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
                                 let j = format!(
-                                    "{{\"status\":{},\"ms\":{},\"bytes\":{},\"body\":\"{}\"}}",
+                                    "{{\"status\":{},\"ms\":{},\"bytes\":{},\"headers\":\"{}\",\"audit\":\"{}\",\"body\":\"{}\"}}",
                                     resp.status,
                                     resp.elapsed_ms,
                                     resp.size_bytes,
-                                    resp.pretty_body
-                                        .replace('\\', "\\\\")
-                                        .replace('"', "\\\"")
-                                        .replace('\n', "\\n")
+                                    json_esc(&resp_hdrs),
+                                    json_esc(&audit_hash),
+                                    json_esc(&resp.pretty_body)
                                 );
                                 write_ui_http_resp(&mut stream, "200 OK", "application/json", &j);
                             }
@@ -1266,7 +1600,7 @@ pub fn serve_postman_ui(
                                 write_ui_http_resp(&mut stream, "400 Bad Request", "text/plain", &e);
                             }
                         }
-                    } else if target == "/shutdown" {
+                    } else if path_only == "/shutdown" {
                         sd.store(true, Ordering::SeqCst);
                         write_ui_http_resp(&mut stream, "200 OK", "text/plain", "BYE");
                     } else {
