@@ -47,6 +47,7 @@ pub struct HttpResponse {
     pub headers: Vec<(String, String)>,
     pub body: String,
     pub pretty_body: String,
+    pub raw_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -474,12 +475,7 @@ pub fn send_http_request_with_tls(
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
         let elapsed_ms = start.elapsed().as_millis() as u64;
-        let raw_s = String::from_utf8_lossy(&raw).to_string();
-        let (head, resp_body) = raw_s
-            .split_once("\r\n\r\n")
-            .or_else(|| raw_s.split_once("\n\n"))
-            .unwrap_or((raw_s.as_str(), ""));
-
+        let (head, raw_body) = split_http_head_body_bytes(&raw);
         let mut head_lines = head.lines();
         let status_line = head_lines.next().unwrap_or("HTTP/1.1 200 OK");
         let mut sp = status_line.splitn(3, ' ');
@@ -493,8 +489,8 @@ pub fn send_http_request_with_tls(
                 resp_headers.push((k.trim().to_string(), v.trim().to_string()));
             }
         }
-        let body_str = resp_body.to_string();
-        let size_bytes = body_str.len();
+        let body_str = String::from_utf8_lossy(raw_body).to_string();
+        let size_bytes = raw_body.len();
         let pretty_body = pretty_json(&body_str);
         return Ok(HttpResponse {
             status,
@@ -504,6 +500,7 @@ pub fn send_http_request_with_tls(
             headers: resp_headers,
             body: body_str,
             pretty_body,
+            raw_bytes: raw_body.to_vec(),
         });
     }
 
@@ -556,11 +553,7 @@ pub fn send_http_request_with_tls(
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let raw_s = String::from_utf8_lossy(&out.stdout).to_string();
-    let (head, resp_body) = raw_s
-        .split_once("\r\n\r\n")
-        .or_else(|| raw_s.split_once("\n\n"))
-        .unwrap_or(("", raw_s.as_str()));
+    let (head, raw_body) = split_http_head_body_bytes(&out.stdout);
     let mut head_lines = head.lines();
     let status_line = head_lines.next().unwrap_or("HTTP/1.1 200 OK");
     let mut sp = status_line.splitn(3, ' ');
@@ -573,8 +566,8 @@ pub fn send_http_request_with_tls(
             resp_headers.push((k.trim().to_string(), v.trim().to_string()));
         }
     }
-    let body_str = resp_body.to_string();
-    let size_bytes = body_str.len();
+    let body_str = String::from_utf8_lossy(raw_body).to_string();
+    let size_bytes = raw_body.len();
     let pretty_body = pretty_json(&body_str);
     Ok(HttpResponse {
         status,
@@ -584,7 +577,268 @@ pub fn send_http_request_with_tls(
         headers: resp_headers,
         body: body_str,
         pretty_body,
+        raw_bytes: raw_body.to_vec(),
     })
+}
+
+fn split_http_head_body_bytes(raw: &[u8]) -> (String, &[u8]) {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        (
+            String::from_utf8_lossy(&raw[..pos]).to_string(),
+            &raw[pos + 4..],
+        )
+    } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+        (
+            String::from_utf8_lossy(&raw[..pos]).to_string(),
+            &raw[pos + 2..],
+        )
+    } else {
+        (String::new(), raw)
+    }
+}
+
+pub fn build_multipart_body(fields: &[(String, String)]) -> Result<(String, String), String> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let boundary = format!("KorPostBoundary{ts}");
+    let mut body = Vec::new();
+    for (k, v) in fields {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        if let Some(fpath) = v.strip_prefix('@') {
+            let clean = fpath.trim();
+            if clean.contains("..") || clean.contains('\\') {
+                return Err(format!("unsafe multipart file path `{clean}`"));
+            }
+            let bytes = fs::read(clean).map_err(|e| format!("failed reading multipart file `{clean}`: {e}"))?;
+            let fname = Path::new(clean)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("upload.bin");
+            body.extend_from_slice(
+                format!("Content-Disposition: form-data; name=\"{k}\"; filename=\"{fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes(),
+            );
+            body.extend_from_slice(&bytes);
+            body.extend_from_slice(b"\r\n");
+        } else {
+            body.extend_from_slice(
+                format!("Content-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes(),
+            );
+        }
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Ok((
+        format!("multipart/form-data; boundary={boundary}"),
+        String::from_utf8_lossy(&body).to_string(),
+    ))
+}
+
+pub fn extract_json_path(json_str: &str, dot_path: &str) -> Result<String, String> {
+    let mut cur = JsonCursor {
+        b: json_str.as_bytes(),
+        i: 0,
+    };
+    let mut val = cur.parse_val()?;
+    for seg in dot_path.split('.').filter(|s| !s.is_empty()) {
+        if let Ok(idx) = seg.parse::<usize>() {
+            if let JVal::Arr(arr) = val {
+                val = arr
+                    .get(idx)
+                    .cloned()
+                    .ok_or_else(|| format!("JSON array index `{idx}` out of range"))?;
+                continue;
+            }
+        }
+        val = val
+            .get(seg)
+            .cloned()
+            .ok_or_else(|| format!("JSON path `{dot_path}` missing `{seg}`"))?;
+    }
+    match val {
+        JVal::Str(s) => Ok(s),
+        JVal::Num(n) => {
+            if n.fract() == 0.0 {
+                Ok(format!("{}", n as i64))
+            } else {
+                Ok(format!("{n}"))
+            }
+        }
+        JVal::Bool(b) => Ok(format!("{b}")),
+        JVal::Null => Ok("null".into()),
+        _ => Err(format!("JSON path `{dot_path}` is not a scalar")),
+    }
+}
+
+pub fn ws_send_and_recv(
+    raw_url: &str,
+    message: &str,
+    headers: &[(String, String, bool)],
+) -> Result<String, String> {
+    let t = raw_url.trim();
+    let ws_prefix = ["ws", "://"].concat();
+    let rest = t
+        .strip_prefix(&ws_prefix)
+        .ok_or_else(|| "only WebSocket TCP URL is supported natively in pure-Rust mode".to_string())?;
+    let (host_port, path) = match rest.find('/') {
+        Some(p) => (&rest[..p], &rest[p..]),
+        None => (rest, "/"),
+    };
+    let addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    };
+    let mut stream = TcpStream::connect(&addr).map_err(|e| format!("WS connect `{addr}` failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let key_b64 = crate::security::base64_encode(b"korpost-ws-key16");
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key_b64}\r\nSec-WebSocket-Version: 13\r\n"
+    );
+    for (k, v, en) in headers {
+        if *en {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+
+    let mut hdr_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !hdr_buf.ends_with(b"\r\n\r\n") && hdr_buf.len() < 8192 {
+        if stream.read(&mut byte).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        hdr_buf.push(byte[0]);
+    }
+    let hdr_s = String::from_utf8_lossy(&hdr_buf);
+    if !hdr_s.contains("101") {
+        return Err(format!("WS handshake rejected: {}", hdr_s.lines().next().unwrap_or("")));
+    }
+
+    let msg_b = message.as_bytes();
+    let mut frame = Vec::with_capacity(msg_b.len() + 14);
+    frame.push(0x81u8);
+    if msg_b.len() < 126 {
+        frame.push(0x80u8 | (msg_b.len() as u8));
+    } else if msg_b.len() <= 65535 {
+        frame.push(0x80u8 | 126u8);
+        frame.extend_from_slice(&(msg_b.len() as u16).to_be_bytes());
+    } else {
+        frame.push(0x80u8 | 127u8);
+        frame.extend_from_slice(&(msg_b.len() as u64).to_be_bytes());
+    }
+    let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+    frame.extend_from_slice(&mask);
+    for (idx, &b) in msg_b.iter().enumerate() {
+        frame.push(b ^ mask[idx & 3]);
+    }
+    stream.write_all(&frame).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+
+    let mut fhdr = [0u8; 2];
+    stream.read_exact(&mut fhdr).map_err(|e| format!("WS read frame header failed: {e}"))?;
+    let mut plen = (fhdr[1] & 0x7f) as usize;
+    if plen == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext).map_err(|e| e.to_string())?;
+        plen = u16::from_be_bytes(ext) as usize;
+    } else if plen == 127 {
+        let mut ext = [0u8; 8];
+        stream.read_exact(&mut ext).map_err(|e| e.to_string())?;
+        plen = (u64::from_be_bytes(ext) as usize).min(4 * 1024 * 1024);
+    }
+    let mut rmask = [0u8; 4];
+    let masked = (fhdr[1] & 0x80) != 0;
+    if masked {
+        stream.read_exact(&mut rmask).map_err(|e| e.to_string())?;
+    }
+    let mut payload = vec![0u8; plen];
+    if plen > 0 {
+        stream.read_exact(&mut payload).map_err(|e| e.to_string())?;
+    }
+    if masked {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= rmask[i & 3];
+        }
+    }
+    Ok(String::from_utf8_lossy(&payload).to_string())
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct BatchRunEntry {
+    pub name: String,
+    pub status: u16,
+    pub ms: u64,
+    pub ok: bool,
+    pub detail: String,
+}
+
+pub fn run_all_requests(
+    ws_dir: &Path,
+    prefix: &str,
+    env_map: &mut BTreeMap<String, String>,
+    vault_map: &BTreeMap<String, String>,
+    extract_rules: &[(String, String)],
+    exp_status: Option<u16>,
+    exp_sub: &str,
+    tls: Option<&TlsClientCert>,
+) -> Result<Vec<BatchRunEntry>, String> {
+    let all = list_http_requests(ws_dir)?;
+    let mut results = Vec::new();
+    for mut req in all {
+        if !prefix.is_empty() && !req.name.starts_with(prefix) {
+            continue;
+        }
+        req.url = resolve_env_vars_full(&req.url, env_map, vault_map);
+        req.body = resolve_env_vars_full(&req.body, env_map, vault_map);
+        for (_, v, _) in &mut req.headers {
+            *v = resolve_env_vars_full(v, env_map, vault_map);
+        }
+        match send_http_request_with_tls(&req.method, &req.url, &req.headers, &req.body, tls) {
+            Ok(resp) => {
+                for (var_name, path) in extract_rules {
+                    if let Ok(val) = extract_json_path(&resp.body, path) {
+                        env_map.insert(var_name.clone(), val);
+                    }
+                }
+                let mut ok = true;
+                let mut detail = format!("HTTP {} {}", resp.status, resp.status_text);
+                if let Some(code) = exp_status {
+                    if let Err(e) = assert_response(&resp, code, exp_sub) {
+                        ok = false;
+                        detail = e;
+                    }
+                } else if !exp_sub.is_empty() {
+                    if let Err(e) = assert_response(&resp, 0, exp_sub) {
+                        ok = false;
+                        detail = e;
+                    }
+                } else if resp.status >= 400 {
+                    ok = false;
+                }
+                results.push(BatchRunEntry {
+                    name: req.name,
+                    status: resp.status,
+                    ms: resp.elapsed_ms,
+                    ok,
+                    detail,
+                });
+            }
+            Err(e) => {
+                results.push(BatchRunEntry {
+                    name: req.name,
+                    status: 0,
+                    ms: 0,
+                    ok: false,
+                    detail: e,
+                });
+            }
+        }
+    }
+    Ok(results)
 }
 
 fn form_escape(s: &str) -> String {
@@ -940,6 +1194,10 @@ fn collect_postman_items(
 pub fn import_postman_collection(json_path: &Path, out_dir: &Path) -> Result<ImportReport, String> {
     let raw = fs::read_to_string(json_path)
         .map_err(|e| format!("failed reading Postman JSON `{}`: {e}", json_path.display()))?;
+    import_postman_json_str(&raw, out_dir)
+}
+
+pub fn import_postman_json_str(raw: &str, out_dir: &Path) -> Result<ImportReport, String> {
     let mut cur = JsonCursor {
         b: raw.as_bytes(),
         i: 0,
@@ -1216,69 +1474,75 @@ fn render_postman_ui_html(_saved: &[SavedHttpRequest]) -> String {
     let mut h = String::from(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>KorPost API Client</title><style>\n\
 *{box-sizing:border-box}body{margin:0;height:100vh;display:flex;font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;overflow:hidden}\n\
-aside{width:270px;background:#111827;border-right:1px solid #1f2937;display:flex;flex-direction:column}\n\
-.brand{padding:14px 16px;border-bottom:1px solid #1f2937;display:flex;justify-content:space-between;align-items:center}\n\
+aside{width:280px;background:#111827;border-right:1px solid #1f2937;display:flex;flex-direction:column}\n\
+.brand{padding:12px 14px;border-bottom:1px solid #1f2937;display:flex;justify-content:space-between;align-items:center}\n\
 .brand b{font-size:15px;color:#38bdf8}.badge{font-size:11px;background:#0f172a;border:1px solid #334155;padding:2px 7px;border-radius:99px;color:#94a3b8}\n\
-.side-ctl{padding:10px;display:flex;gap:6px;border-bottom:1px solid #1f2937}\n\
-input,select,textarea,button{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px 9px;font-size:13px}\n\
+.side-ctl{padding:8px;display:flex;gap:5px;border-bottom:1px solid #1f2937;flex-wrap:wrap}\n\
+input,select,textarea,button{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px;font-size:12px}\n\
 textarea,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}\n\
 button{cursor:pointer;font-weight:600}button.primary{background:#0284c7;border-color:#0284c7;color:#fff}\n\
 button.primary:hover{background:#0369a1}button:hover{border-color:#64748b}\n\
 #req-list{list-style:none;margin:0;padding:6px;overflow-y:auto;flex:1}\n\
-#req-list li{padding:8px 10px;border-radius:6px;cursor:pointer;margin-bottom:4px;border:1px solid transparent;display:flex;flex-direction:column;gap:2px}\n\
+#req-list li{padding:7px 9px;border-radius:6px;cursor:pointer;margin-bottom:4px;border:1px solid transparent;display:flex;flex-direction:column;gap:2px}\n\
 #req-list li:hover{background:#1e293b;border-color:#334155}\n\
 .mtag{font-size:10px;font-weight:700;padding:1px 5px;border-radius:4px;margin-right:6px;background:#1e293b;color:#34d399}\n\
-main{flex:1;display:flex;flex-direction:column;padding:14px;gap:10px;min-width:0}\n\
-.bar{display:flex;gap:8px;align-items:center}\n\
-.url-in{flex:1}\n\
-.tabs{display:flex;gap:6px;border-bottom:1px solid #1f2937;padding-bottom:6px}\n\
-.tab{background:transparent;border:1px solid transparent;color:#94a3b8;padding:5px 10px}\n\
+main{flex:1;display:flex;flex-direction:column;padding:12px;gap:8px;min-width:0}\n\
+.bar{display:flex;gap:6px;align-items:center}.url-in{flex:1}\n\
+.tabs{display:flex;gap:5px;border-bottom:1px solid #1f2937;padding-bottom:6px;flex-wrap:wrap}\n\
+.tab{background:transparent;border:1px solid transparent;color:#94a3b8;padding:4px 9px}\n\
 .tab.active{background:#1e293b;border-color:#334155;color:#f8fafc}\n\
-.pane{display:none;flex-direction:column;gap:8px}.pane.active{display:flex}\n\
-.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}\n\
+.pane{display:none;flex-direction:column;gap:6px}.pane.active{display:flex}\n\
+.row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}\n\
 .resp-head{display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:#111827;border:1px solid #1f2937;border-radius:6px}\n\
 pre{flex:1;margin:0;background:#020617;border:1px solid #1f2937;border-radius:6px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-word}\n\
-.hide{display:none}\n\
 </style></head><body>\n",
     );
     h.push_str(
-        "<aside><div class=\"brand\"><b>KorPost</b><span class=\"badge\">Pure-Rust &lt;2MB</span></div>\n\
-<div class=\"side-ctl\"><input id=\"filter\" placeholder=\"Filter saved...\" style=\"flex:1\"/>\n\
-<button type=\"button\" id=\"btn-new\">+ New</button></div><ul id=\"req-list\"></ul></aside>\n\
+        "<aside><div class=\"brand\"><b>KorPost</b><span class=\"badge\">Enterprise PQC</span></div>\n\
+<div class=\"side-ctl\"><input id=\"filter\" placeholder=\"Filter saved...\" style=\"flex:1;min-width:110px\"/>\n\
+<button type=\"button\" id=\"btn-new\">+ New</button><button type=\"button\" id=\"btn-run-all\">Run Suite</button></div>\n\
+<ul id=\"req-list\"></ul></aside>\n\
 <main><form id=\"req-form\" method=\"POST\" action=\"/api/send\" class=\"bar\">\n\
 <select id=\"method\" name=\"method\"><option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option><option>DELETE</option><option>HEAD</option></select>\n\
 <input id=\"url\" name=\"url\" class=\"url-in\" placeholder=\"https://api.github.com or http://{{host}}/v1/health\"/>\n\
-<input id=\"req-name\" placeholder=\"save_name\" style=\"width:130px\"/>\n\
+<input id=\"req-name\" placeholder=\"save_name\" style=\"width:120px\"/>\n\
 <button type=\"button\" id=\"btn-save\">Save</button>\n\
 <button type=\"submit\" class=\"primary\">Send</button></form>\n",
     );
     h.push_str(
         "<div class=\"tabs\"><button type=\"button\" class=\"tab active\" data-t=\"body\">Body</button>\n\
 <button type=\"button\" class=\"tab\" data-t=\"headers\">Headers</button>\n\
-<button type=\"button\" class=\"tab\" data-t=\"auth\">Auth (JWT/Basic/HMAC)</button>\n\
+<button type=\"button\" class=\"tab\" data-t=\"auth\">Auth &amp; mTLS &amp; PQC</button>\n\
 <button type=\"button\" class=\"tab\" data-t=\"env\">Env &amp; Vault</button>\n\
+<button type=\"button\" class=\"tab\" data-t=\"import\">Import Postman</button>\n\
+<button type=\"button\" class=\"tab\" data-t=\"ws\">WebSocket</button>\n\
 <button type=\"button\" class=\"tab\" data-t=\"jwt\">JWT Inspector</button></div>\n",
     );
     h.push_str(
         "<div id=\"p-body\" class=\"pane active\"><div class=\"row\"><button type=\"button\" id=\"btn-pretty\">Pretty JSON</button><span class=\"badge\">JSON / Raw Body</span></div>\n\
-<textarea id=\"body\" name=\"body\" rows=\"6\" placeholder=\"{\\\"hello\\\":\\\"korpost\\\"}\"></textarea></div>\n\
-<div id=\"p-headers\" class=\"pane\"><textarea id=\"headers\" rows=\"6\" placeholder=\"Accept: application/json\nX-App: KorPost\"></textarea></div>\n\
+<textarea id=\"body\" name=\"body\" rows=\"5\" placeholder=\"{\\\"hello\\\":\\\"korpost\\\"}\"></textarea></div>\n\
+<div id=\"p-headers\" class=\"pane\"><textarea id=\"headers\" rows=\"5\" placeholder=\"Accept: application/json\nX-App: KorPost\"></textarea></div>\n\
 <div id=\"p-auth\" class=\"pane\"><div class=\"row\">\n\
-<select id=\"auth-type\"><option value=\"none\">No Auth</option><option value=\"bearer\">Bearer Token</option><option value=\"basic\">Basic (user:pass)</option><option value=\"jwt\">JWT HS256 Mint</option><option value=\"hmac\">HMAC-SHA256 Sign</option></select>\n\
-<input id=\"auth-val\" placeholder=\"Token / user:pass / Secret\" style=\"flex:1\"/>\n\
-<input id=\"auth-extra\" placeholder=\"JWT claims JSON e.g. {&quot;sub&quot;:&quot;api&quot;}\" style=\"flex:1\"/></div></div>\n\
+<select id=\"auth-type\"><option value=\"none\">No Auth</option><option value=\"bearer\">Bearer Token</option><option value=\"basic\">Basic (user:pass)</option><option value=\"jwt\">JWT HS256 Mint</option><option value=\"pq_jwt\">JWT ML-DSA-65 (PQC)</option><option value=\"hmac\">HMAC-SHA256 Sign</option><option value=\"oauth\">OAuth 2.0 Client Creds</option></select>\n\
+<input id=\"auth-val\" placeholder=\"Token / user:pass / Secret / PQ Seed / OAuth Client ID\" style=\"flex:1\"/>\n\
+<input id=\"auth-extra\" placeholder=\"JWT Claims OR OAuth Secret\" style=\"flex:1\"/></div>\n\
+<div class=\"row\"><input id=\"oauth-url\" placeholder=\"OAuth Token URL\" style=\"flex:1\"/><input id=\"oauth-scope\" placeholder=\"OAuth scope\" style=\"width:130px\"/><input id=\"pq-seed\" placeholder=\"PQ Receipt Seed (ML-DSA-65)\" style=\"flex:1\"/></div>\n\
+<div class=\"row\"><input id=\"cert-path\" placeholder=\"mTLS cert PEM path\" style=\"flex:1\"/><input id=\"key-path\" placeholder=\"mTLS key PEM path\" style=\"flex:1\"/><input id=\"ca-path\" placeholder=\"mTLS CA PEM path\" style=\"flex:1\"/></div></div>\n\
 <div id=\"p-env\" class=\"pane\"><div class=\"row\"><span class=\"badge\" id=\"vault-info\">Vault keys: click Refresh</span><button type=\"button\" id=\"btn-vkeys\">Refresh Vault Keys</button></div>\n\
-<textarea id=\"env-json\" rows=\"5\" placeholder=\"{&quot;host&quot;:&quot;127.0.0.1:8080&quot;}\"></textarea></div>\n\
-<div id=\"p-jwt\" class=\"pane\"><div class=\"row\"><input id=\"jwt-in\" placeholder=\"Paste JWT token (header.payload.sig)\" style=\"flex:1\"/><button type=\"button\" id=\"btn-jwt-dec\">Decode JWT</button></div></div>\n",
+<textarea id=\"env-json\" rows=\"4\" placeholder=\"{&quot;host&quot;:&quot;127.0.0.1:8080&quot;}\"></textarea></div>\n\
+<div id=\"p-import\" class=\"pane\"><div class=\"row\"><button type=\"button\" id=\"btn-import-pm\" class=\"primary\">Import Postman v2.1 JSON</button></div>\n\
+<textarea id=\"pm-json\" rows=\"4\" placeholder=\"Paste Postman collection JSON...\"></textarea></div>\n\
+<div id=\"p-ws\" class=\"pane\"><div class=\"row\"><input id=\"ws-url\" placeholder=\"ws://127.0.0.1:9001/ws\" style=\"flex:1\"/><input id=\"ws-msg\" placeholder=\"Message payload\" style=\"flex:1\"/><button type=\"button\" id=\"btn-ws-send\" class=\"primary\">WS Send</button></div></div>\n\
+<div id=\"p-jwt\" class=\"pane\"><div class=\"row\"><input id=\"jwt-in\" placeholder=\"Paste HS256 or ML-DSA-65 JWT\" style=\"flex:1\"/><button type=\"button\" id=\"btn-jwt-dec\">Decode JWT</button></div></div>\n",
     );
     h.push_str(
-        "<div class=\"resp-head\"><span id=\"meta\">Ready (KorPost Enterprise Engine)</span>\n\
-<div class=\"row\"><button type=\"button\" id=\"r-body-tab\">Body</button><button type=\"button\" id=\"r-hdr-tab\">Headers</button></div></div>\n\
+        "<div class=\"resp-head\"><span id=\"meta\">Ready (KorPost Enterprise PQC Engine)</span>\n\
+<div class=\"row\"><button type=\"button\" id=\"r-body-tab\">Body</button><button type=\"button\" id=\"r-hdr-tab\">Headers</button><button type=\"button\" id=\"r-rcpt-tab\">PQ Receipt</button></div></div>\n\
 <pre id=\"out\">Select a saved request on the left or send a request above.</pre></main>\n",
     );
     h.push_str(
         "<script>\n\
-var lastResp={body:'Ready (KorPost Enterprise Engine)',headers:''},allReqs=[];\n\
+var lastResp={body:'Ready (KorPost Enterprise PQC Engine)',headers:'',receipt:''},allReqs=[];\n\
 function q(id){return document.getElementById(id);}\n\
 function encForm(obj){return Object.keys(obj).map(function(k){return encodeURIComponent(k)+'='+encodeURIComponent(obj[k]||'');}).join('&');}\n\
 document.querySelectorAll('.tab').forEach(function(b){b.onclick=function(){document.querySelectorAll('.tab,.pane').forEach(function(el){el.classList.remove('active');});b.classList.add('active');q('p-'+b.dataset.t).classList.add('active');};});\n\
@@ -1288,11 +1552,14 @@ function loadReq(name){fetch('/api/load?name='+encodeURIComponent(name)).then(fu
 q('filter').oninput=renderList;\n\
 q('btn-new').onclick=function(){q('req-name').value='';q('method').value='GET';q('url').value='';q('headers').value='';q('body').value='';q('meta').textContent='New Request';};\n\
 q('btn-pretty').onclick=function(){try{q('body').value=JSON.stringify(JSON.parse(q('body').value),null,2);}catch(e){}};\n\
-q('r-body-tab').onclick=function(){q('out').textContent=lastResp.body;};q('r-hdr-tab').onclick=function(){q('out').textContent=lastResp.headers||'(no headers)';};\n\
+q('r-body-tab').onclick=function(){q('out').textContent=lastResp.body;};q('r-hdr-tab').onclick=function(){q('out').textContent=lastResp.headers||'(no headers)';};q('r-rcpt-tab').onclick=function(){q('out').textContent=lastResp.receipt||'(set PQ Receipt Seed to sign)';};\n\
 q('btn-save').onclick=function(){var nm=q('req-name').value.trim()||'untitled';fetch('/api/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:encForm({name:nm,method:q('method').value,url:q('url').value,headers:q('headers').value,body:q('body').value})}).then(function(r){return r.text();}).then(function(t){q('meta').textContent=t;refreshReqs();});};\n\
 q('btn-vkeys').onclick=function(){fetch('/api/vault-keys').then(function(r){return r.json();}).then(function(d){q('vault-info').textContent='Vault keys: '+(d.keys&&d.keys.length?d.keys.join(', '):(d.note||'none'));});};\n\
 q('btn-jwt-dec').onclick=function(){fetch('/api/jwt-decode',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:encForm({token:q('jwt-in').value})}).then(function(r){return r.text();}).then(function(t){q('out').textContent=t;});};\n\
-q('req-form').onsubmit=function(ev){ev.preventDefault();q('meta').textContent='Sending...';fetch('/api/send',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:encForm({method:q('method').value,url:q('url').value,headers:q('headers').value,body:q('body').value,auth_type:q('auth-type').value,auth_val:q('auth-val').value,auth_extra:q('auth-extra').value,env_json:q('env-json').value})}).then(function(r){if(!r.ok)return r.text().then(function(e){throw new Error(e);});return r.json();}).then(function(d){lastResp.body=d.body||'';lastResp.headers=d.headers||'';q('meta').textContent='HTTP '+d.status+' | '+d.ms+' ms | '+d.bytes+' bytes'+(d.audit?' | audit:'+d.audit.slice(0,12):'');q('out').textContent=lastResp.body;}).catch(function(e){q('meta').textContent='Error';q('out').textContent=String(e);});};\n\
+q('btn-import-pm').onclick=function(){fetch('/api/import-postman',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:encForm({json:q('pm-json').value})}).then(function(r){return r.text();}).then(function(t){q('meta').textContent=t;refreshReqs();});};\n\
+q('btn-run-all').onclick=function(){q('meta').textContent='Running suite...';fetch('/api/run-all',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:encForm({env_json:q('env-json').value})}).then(function(r){return r.text();}).then(function(t){q('meta').textContent='Suite Complete';q('out').textContent=t;});};\n\
+q('btn-ws-send').onclick=function(){q('meta').textContent='WS connecting...';fetch('/api/ws',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:encForm({url:q('ws-url').value,msg:q('ws-msg').value})}).then(function(r){return r.text();}).then(function(t){q('meta').textContent='WS Reply';q('out').textContent=t;});};\n\
+q('req-form').onsubmit=function(ev){ev.preventDefault();q('meta').textContent='Sending...';fetch('/api/send',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:encForm({method:q('method').value,url:q('url').value,headers:q('headers').value,body:q('body').value,auth_type:q('auth-type').value,auth_val:q('auth-val').value,auth_extra:q('auth-extra').value,oauth_url:q('oauth-url').value,oauth_scope:q('oauth-scope').value,pq_seed:q('pq-seed').value,cert_path:q('cert-path').value,key_path:q('key-path').value,ca_path:q('ca-path').value,env_json:q('env-json').value})}).then(function(r){if(!r.ok)return r.text().then(function(e){throw new Error(e);});return r.json();}).then(function(d){lastResp.body=d.body||'';lastResp.headers=d.headers||'';lastResp.receipt=d.pq_receipt||'';q('meta').textContent='HTTP '+d.status+' | '+d.ms+' ms | '+d.bytes+' bytes'+(d.audit?' | audit:'+d.audit.slice(0,12):'');q('out').textContent=lastResp.body;}).catch(function(e){q('meta').textContent='Error';q('out').textContent=String(e);});};\n\
 refreshReqs();\n\
 </script></body></html>",
     );
@@ -1554,6 +1821,13 @@ pub fn serve_postman_ui_with_security(
                         for (_, val, _) in &mut hdrs {
                             *val = resolve_env_vars_full(val, &env_map, &vmap);
                         }
+                        let tls = TlsClientCert {
+                            cert_path: form.get("cert_path").filter(|s| !s.trim().is_empty()).cloned(),
+                            key_path: form.get("key_path").filter(|s| !s.trim().is_empty()).cloned(),
+                            ca_path: form.get("ca_path").filter(|s| !s.trim().is_empty()).cloned(),
+                        };
+                        let has_tls = tls.cert_path.is_some() || tls.key_path.is_some() || tls.ca_path.is_some();
+                        let tls_opt = if has_tls { Some(&tls) } else { None };
                         let atype = form.get("auth_type").map(|s| s.as_str()).unwrap_or("none");
                         let aval = form.get("auth_val").map(|s| s.as_str()).unwrap_or("");
                         let aextra = form.get("auth_extra").map(|s| s.as_str()).unwrap_or("");
@@ -1570,28 +1844,47 @@ pub fn serve_postman_ui_with_security(
                                     hdrs.push(("Authorization".into(), format!("Bearer {tok}"), true));
                                 }
                             }
+                            "pq_jwt" if !aval.is_empty() => {
+                                let claims = if aextra.trim().is_empty() { "{\"sub\":\"korpost-pqc\"}" } else { aextra };
+                                if let Ok(tok) = crate::pqc::pq_jwt_mint(claims, aval, 3600) {
+                                    hdrs.push(("Authorization".into(), format!("Bearer {tok}"), true));
+                                }
+                            }
                             "hmac" if !aval.is_empty() => {
                                 let (ts, sig) = crate::security::sign_hmac_request(&m, &u, &b, aval);
                                 hdrs.push(("X-Timestamp".into(), ts, true));
                                 hdrs.push(("X-Signature-256".into(), sig, true));
                             }
+                            "oauth" if !aval.is_empty() => {
+                                let ourl = form.get("oauth_url").map(|s| s.as_str()).unwrap_or("");
+                                let scope = form.get("oauth_scope").map(|s| s.as_str()).unwrap_or("");
+                                if let Ok(tok) = fetch_oauth2_client_credentials(ourl, aval, aextra, scope, tls_opt) {
+                                    hdrs.push(("Authorization".into(), format!("Bearer {tok}"), true));
+                                }
+                            }
                             _ => {}
                         }
-                        match send_http_request(&m, &u, &hdrs, &b) {
+                        match send_http_request_with_tls(&m, &u, &hdrs, &b, tls_opt) {
                             Ok(resp) => {
                                 let audit_hash = if let Some(ref ap) = *aud {
                                     crate::security::append_audit_entry(ap, &m, &u, resp.status, resp.elapsed_ms, resp.size_bytes, None).unwrap_or_default()
                                 } else {
                                     String::new()
                                 };
+                                let pq_rcpt = form
+                                    .get("pq_seed")
+                                    .filter(|s| !s.trim().is_empty())
+                                    .and_then(|s| crate::pqc::pq_receipt_issue(s, &m, &u, resp.status, &resp.body).ok())
+                                    .unwrap_or_default();
                                 let resp_hdrs = resp.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
                                 let j = format!(
-                                    "{{\"status\":{},\"ms\":{},\"bytes\":{},\"headers\":\"{}\",\"audit\":\"{}\",\"body\":\"{}\"}}",
+                                    "{{\"status\":{},\"ms\":{},\"bytes\":{},\"headers\":\"{}\",\"audit\":\"{}\",\"pq_receipt\":\"{}\",\"body\":\"{}\"}}",
                                     resp.status,
                                     resp.elapsed_ms,
                                     resp.size_bytes,
                                     json_esc(&resp_hdrs),
                                     json_esc(&audit_hash),
+                                    json_esc(&pq_rcpt),
                                     json_esc(&resp.pretty_body)
                                 );
                                 write_ui_http_resp(&mut stream, "200 OK", "application/json", &j);
@@ -1599,6 +1892,49 @@ pub fn serve_postman_ui_with_security(
                             Err(e) => {
                                 write_ui_http_resp(&mut stream, "400 Bad Request", "text/plain", &e);
                             }
+                        }
+                    } else if method == "POST" && path_only == "/api/import-postman" {
+                        let form = parse_form_kv(&body);
+                        let raw_json = form.get("json").map(|s| s.as_str()).unwrap_or("");
+                        match import_postman_json_str(raw_json, &ws_d) {
+                            Ok(rep) => write_ui_http_resp(
+                                &mut stream,
+                                "200 OK",
+                                "text/plain",
+                                &format!("Imported {} request(s)", rep.imported),
+                            ),
+                            Err(e) => write_ui_http_resp(&mut stream, "400 Bad Request", "text/plain", &e),
+                        }
+                    } else if method == "POST" && path_only == "/api/run-all" {
+                        let form = parse_form_kv(&body);
+                        let mut env_map = parse_env_json(form.get("env_json").map(|s| s.as_str()).unwrap_or(""));
+                        let eff_key = vk
+                            .as_deref()
+                            .map(|s| s.to_string())
+                            .or_else(|| std::env::var("KORPOST_VAULT_KEY").ok())
+                            .unwrap_or_default();
+                        let vmap = if eff_key.is_empty() {
+                            BTreeMap::new()
+                        } else {
+                            crate::security::vault_load_map(&ws_d, &eff_key).unwrap_or_default()
+                        };
+                        match run_all_requests(&ws_d, "", &mut env_map, &vmap, &[], None, "", None) {
+                            Ok(entries) => {
+                                let lines: Vec<String> = entries
+                                    .iter()
+                                    .map(|e| format!("{} | {} | {}ms | {}", if e.ok { "PASS" } else { "FAIL" }, e.name, e.ms, e.detail))
+                                    .collect();
+                                write_ui_http_resp(&mut stream, "200 OK", "text/plain", &lines.join("\n"));
+                            }
+                            Err(e) => write_ui_http_resp(&mut stream, "400 Bad Request", "text/plain", &e),
+                        }
+                    } else if method == "POST" && path_only == "/api/ws" {
+                        let form = parse_form_kv(&body);
+                        let u = form.get("url").map(|s| s.as_str()).unwrap_or("");
+                        let msg = form.get("msg").map(|s| s.as_str()).unwrap_or("");
+                        match ws_send_and_recv(u, msg, &[]) {
+                            Ok(reply) => write_ui_http_resp(&mut stream, "200 OK", "text/plain", &reply),
+                            Err(e) => write_ui_http_resp(&mut stream, "400 Bad Request", "text/plain", &e),
                         }
                     } else if path_only == "/shutdown" {
                         sd.store(true, Ordering::SeqCst);

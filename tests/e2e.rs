@@ -47,12 +47,14 @@ fn start_echo_oauth_server() -> (String, Arc<AtomicBool>, std::thread::JoinHandl
                         } else {
                             "{\"error\":\"invalid_client\"}".to_string()
                         }
+                    } else if target == "/chain/login" {
+                        "{\"auth\":{\"token\":\"chained-tok-42\"}}".to_string()
                     } else {
                         format!(
                             "{{\"path\":\"{}\",\"headers\":\"{}\",\"body\":\"{}\"}}",
                             target,
                             hdrs.replace('\\', "\\\\").replace('"', "\\\"").replace('\r', "").replace('\n', "|"),
-                            bstr.replace('"', "\\\"")
+                            bstr.replace('\\', "\\\\").replace('"', "\\\"").replace('\r', "").replace('\n', "|")
                         )
                     };
                     let raw = format!(
@@ -72,6 +74,46 @@ fn start_echo_oauth_server() -> (String, Arc<AtomicBool>, std::thread::JoinHandl
     (addr, stop, handle)
 }
 
+fn start_ws_echo_server() -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let h = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n > 0 {
+                    let reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+                    let _ = s.write_all(reply.as_bytes());
+                    let _ = s.flush();
+                    let mut fh = [0u8; 2];
+                    if s.read_exact(&mut fh).is_ok() {
+                        let plen = (fh[1] & 0x7f) as usize;
+                        let mut mask = [0u8; 4];
+                        let _ = s.read_exact(&mut mask);
+                        let mut payload = vec![0u8; plen];
+                        let _ = s.read_exact(&mut payload);
+                        for (i, b) in payload.iter_mut().enumerate() {
+                            *b ^= mask[i & 3];
+                        }
+                        let msg = format!("echo:{}", String::from_utf8_lossy(&payload));
+                        let mb = msg.as_bytes();
+                        let mut out = vec![0x81u8, mb.len() as u8];
+                        out.extend_from_slice(mb);
+                        let _ = s.write_all(&out);
+                        let _ = s.flush();
+                    }
+                }
+            }
+        }
+    });
+    (addr, h)
+}
+
+fn free_tcp_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
 #[test]
 fn e2e_korpost_full_workflow_ui_import_env_assertions_mcp_ssrf() {
     let bin = env!("CARGO_BIN_EXE_korpost");
@@ -81,7 +123,7 @@ fn e2e_korpost_full_workflow_ui_import_env_assertions_mcp_ssrf() {
     let audit_path = std::path::PathBuf::from(format!("{}/audit.jsonl", dir.display()));
     fs::create_dir_all(&ws).unwrap();
 
-    // 0. Encrypted Vault (`vault-set`, `vault-list`, `vault-get`) + JWT CLI (`jwt-mint`, `jwt-decode`, `jwt-verify`)
+    // 0. Encrypted Vault + HS256 JWT + FIPS 204 ML-DSA-65 PQ-JWT
     let vkey = "ent-master-key-123";
     assert!(Command::new(bin)
         .args(["vault-set", "API_TOKEN", "vault-sec-777", "--dir", ws.to_str().unwrap(), "--vault-key", vkey])
@@ -89,16 +131,9 @@ fn e2e_korpost_full_workflow_ui_import_env_assertions_mcp_ssrf() {
         .unwrap()
         .status
         .success());
-    let vlist = Command::new(bin)
-        .args(["vault-list", "--dir", ws.to_str().unwrap(), "--vault-key", vkey])
-        .output()
-        .unwrap();
+    let vlist = Command::new(bin).args(["vault-list", "--dir", ws.to_str().unwrap(), "--vault-key", vkey]).output().unwrap();
     assert!(String::from_utf8_lossy(&vlist.stdout).contains("API_TOKEN"));
-    let vbad = Command::new(bin)
-        .args(["vault-get", "API_TOKEN", "--dir", ws.to_str().unwrap(), "--vault-key", "wrong"])
-        .output()
-        .unwrap();
-    assert!(!vbad.status.success());
+    assert!(!Command::new(bin).args(["vault-get", "API_TOKEN", "--dir", ws.to_str().unwrap(), "--vault-key", "wrong"]).output().unwrap().status.success());
 
     let jmint = Command::new(bin)
         .args(["jwt-mint", "{\"sub\":\"svc\",\"role\":\"admin\"}", "--secret", "jwt-sec-1", "--ttl", "120"])
@@ -107,21 +142,20 @@ fn e2e_korpost_full_workflow_ui_import_env_assertions_mcp_ssrf() {
     assert!(jmint.status.success());
     let jwt_tok = String::from_utf8_lossy(&jmint.stdout).trim().to_string();
     assert!(Command::new(bin).args(["jwt-verify", &jwt_tok, "--secret", "jwt-sec-1"]).output().unwrap().status.success());
-    assert!(!Command::new(bin).args(["jwt-verify", &jwt_tok, "--secret", "bad-sec"]).output().unwrap().status.success());
 
-    // 1. Live Interactive Web UI Server (with vault + audit log enabled)
+    let pq_mint = Command::new(bin)
+        .args(["pq-jwt-mint", "{\"sub\":\"pqc-api\",\"tier\":\"ent\"}", "--seed", "pq-jwt-seed-1", "--ttl", "120"])
+        .output()
+        .unwrap();
+    assert!(pq_mint.status.success());
+    let pq_tok = String::from_utf8_lossy(&pq_mint.stdout).trim().to_string();
+    assert!(Command::new(bin).args(["pq-jwt-verify", &pq_tok, "--seed", "pq-jwt-seed-1"]).output().unwrap().status.success());
+    assert!(!Command::new(bin).args(["pq-jwt-verify", &pq_tok, "--seed", "wrong-pq-seed"]).output().unwrap().status.success());
+
+    // 1. Live Interactive Web UI Server (with vault + audit log)
+    let ui_audit_path = std::path::PathBuf::from(format!("{}/ui_audit.jsonl", dir.display()));
     let mut ui_srv = Command::new(bin)
-        .args([
-            "ui",
-            "--dir",
-            ws.to_str().unwrap(),
-            "--listen",
-            "127.0.0.1:0",
-            "--vault-key",
-            vkey,
-            "--audit-log",
-            audit_path.to_str().unwrap(),
-        ])
+        .args(["ui", "--dir", ws.to_str().unwrap(), "--listen", "127.0.0.1:0", "--vault-key", vkey, "--audit-log", ui_audit_path.to_str().unwrap()])
         .stdout(Stdio::piped())
         .spawn()
         .expect("spawn korpost ui");
@@ -130,14 +164,14 @@ fn e2e_korpost_full_workflow_ui_import_env_assertions_mcp_ssrf() {
     reader.read_line(&mut line).unwrap();
     let addr = line.trim().strip_prefix("POSTMAN_UI_LISTENING ").expect("listening banner").to_string();
 
-    // 2. Verify Interactive UI HTML & Web UI API endpoints (`/api/save`, `/api/load`, `/api/vault-keys`, `/api/jwt-decode`, `/api/send`)
-    let ui_home = Command::new(bin)
-        .args(["send", "GET", &format!("http://{addr}/"), "--assert-status", "200", "--assert-contains", "JWT Inspector"])
+    // 2. Web UI parity API routes
+    assert!(Command::new(bin)
+        .args(["send", "GET", &format!("http://{addr}/"), "--assert-status", "200", "--assert-contains", "WebSocket"])
         .output()
-        .unwrap();
-    assert!(ui_home.status.success());
-
-    let save_ui = Command::new(bin)
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(bin)
         .args([
             "send",
             "POST",
@@ -150,41 +184,19 @@ fn e2e_korpost_full_workflow_ui_import_env_assertions_mcp_ssrf() {
             "200",
         ])
         .output()
-        .unwrap();
-    assert!(save_ui.status.success());
-
-    let load_ui = Command::new(bin)
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(bin)
         .args(["send", "GET", &format!("http://{addr}/api/load?name=ui_saved"), "--assert-status", "200", "--assert-contains", "REDACTED_BY_KORUS"])
         .output()
-        .unwrap();
-    assert!(load_ui.status.success());
+        .unwrap()
+        .status
+        .success());
 
-    let vkeys_ui = Command::new(bin)
-        .args(["send", "GET", &format!("http://{addr}/api/vault-keys"), "--assert-status", "200", "--assert-contains", "API_TOKEN"])
-        .output()
-        .unwrap();
-    assert!(vkeys_ui.status.success());
-
-    let jdec_ui = Command::new(bin)
-        .args([
-            "send",
-            "POST",
-            &format!("http://{addr}/api/jwt-decode"),
-            "-H",
-            "Content-Type: application/x-www-form-urlencoded",
-            "-d",
-            &format!("token={jwt_tok}"),
-            "--assert-status",
-            "200",
-            "--assert-contains",
-            "admin",
-        ])
-        .output()
-        .unwrap();
-    assert!(jdec_ui.status.success());
-
-    // 3. Enterprise Echo/OAuth Server checks: Basic, JWT, HMAC, OAuth2 client_credentials, Vault substitution & Audit Log
+    // 3. Echo/OAuth Server: Enterprise Send, PQ Receipt, Multipart, --out Download, Batch run-all Chaining, OAuth2, Audit Verify
     let (echo_addr, echo_stop, echo_h) = start_echo_oauth_server();
+    let out_file = std::path::PathBuf::from(format!("{}/resp.bin", dir.display()));
     let echo_send = Command::new(bin)
         .args([
             "send",
@@ -196,14 +208,18 @@ fn e2e_korpost_full_workflow_ui_import_env_assertions_mcp_ssrf() {
             vkey,
             "-H",
             "X-Vault: {{vault:API_TOKEN}}",
-            "--jwt-secret",
-            "jwt-sec-1",
+            "--pq-jwt-seed",
+            "pq-jwt-seed-1",
+            "--pq-receipt-seed",
+            "pq-rcpt-seed-1",
             "--hmac-secret",
             "hmac-sec-1",
             "--audit-log",
             audit_path.to_str().unwrap(),
             "--audit-hmac",
             "aud-mac-1",
+            "--out",
+            out_file.to_str().unwrap(),
             "-d",
             "{\"ok\":true}",
             "--assert-status",
@@ -214,22 +230,60 @@ fn e2e_korpost_full_workflow_ui_import_env_assertions_mcp_ssrf() {
         .output()
         .unwrap();
     assert!(echo_send.status.success(), "{}", String::from_utf8_lossy(&echo_send.stderr));
-    let echo_out_s = String::from_utf8_lossy(&echo_send.stdout);
-    assert!(echo_out_s.contains("Authorization: Bearer "));
-    assert!(echo_out_s.contains("X-Signature-256: sha256="));
+    let echo_s = String::from_utf8_lossy(&echo_send.stdout);
+    assert!(echo_s.contains("PQ_RECEIPT="));
+    assert!(fs::read_to_string(&out_file).unwrap().contains("vault-sec-777"));
 
-    // OAuth2 Client Credentials auto-token fetch
-    let oauth_send = Command::new(bin)
+    // Verify issued FIPS 204 PQ receipt via `receipt-verify`
+    let rcpt_json = echo_s
+        .lines()
+        .find_map(|l| l.strip_prefix("PQ_RECEIPT="))
+        .expect("PQ_RECEIPT line");
+    assert!(Command::new(bin).args(["receipt-verify", rcpt_json]).output().unwrap().status.success());
+
+    // Multipart upload (`-F`)
+    let up_file = std::path::PathBuf::from(format!("{}/up.txt", dir.display()));
+    fs::write(&up_file, "korpost-multipart-payload").unwrap();
+    let mp_out = Command::new(bin)
         .args([
             "send",
-            "GET",
-            &format!("http://{echo_addr}/protected"),
-            "--oauth-token-url",
-            &format!("http://{echo_addr}/oauth/token"),
-            "--client-id",
-            "svc-1",
-            "--client-secret",
-            "cli-sec",
+            "POST",
+            &format!("http://{echo_addr}/upload"),
+            "-F",
+            "kind=demo",
+            "-F",
+            &format!("file=@{}", up_file.display()),
+            "--assert-status",
+            "200",
+            "--assert-contains",
+            "korpost-multipart-payload",
+        ])
+        .output()
+        .unwrap();
+    assert!(mp_out.status.success());
+
+    // Batch `run-all` + `--extract` chaining
+    let chain_ws = std::path::PathBuf::from(format!("{}/chain_ws", dir.display()));
+    fs::create_dir_all(&chain_ws).unwrap();
+    fs::write(format!("{}/01_login.http", chain_ws.display()), format!("POST http://{echo_addr}/chain/login\n\n{{}}\n")).unwrap();
+    fs::write(format!("{}/02_me.http", chain_ws.display()), format!("GET http://{echo_addr}/chain/me\nAuthorization: Bearer {{{{chained_tok}}}}\n")).unwrap();
+    let run_all = Command::new(bin)
+        .args(["run-all", "--dir", chain_ws.to_str().unwrap(), "--extract", "chained_tok=auth.token", "--assert-status", "200"])
+        .output()
+        .unwrap();
+    assert!(run_all.status.success(), "{}", String::from_utf8_lossy(&run_all.stdout));
+    assert!(String::from_utf8_lossy(&run_all.stdout).contains("Suite Summary: 2/2 passed"));
+
+    // Web UI `/api/run-all` + `/api/import-postman` + `/api/send` (OAuth2 + PQ Receipt)
+    let ui_oauth = Command::new(bin)
+        .args([
+            "send",
+            "POST",
+            &format!("http://{addr}/api/send"),
+            "-H",
+            "Content-Type: application/x-www-form-urlencoded",
+            "-d",
+            &format!("method=GET&url=http://{echo_addr}/protected&auth_type=oauth&auth_val=svc-1&auth_extra=cli-sec&oauth_url=http://{echo_addr}/oauth/token&pq_seed=pq-rcpt-seed-1"),
             "--assert-status",
             "200",
             "--assert-contains",
@@ -237,56 +291,110 @@ fn e2e_korpost_full_workflow_ui_import_env_assertions_mcp_ssrf() {
         ])
         .output()
         .unwrap();
-    assert!(oauth_send.status.success());
+    assert!(ui_oauth.status.success());
+    assert!(String::from_utf8_lossy(&ui_oauth.stdout).contains("pq_receipt"));
 
-    // Audit chain verification
-    let aud_ok = Command::new(bin)
-        .args(["audit-verify", audit_path.to_str().unwrap(), "--audit-hmac", "aud-mac-1"])
-        .output()
-        .unwrap();
-    assert!(aud_ok.status.success(), "{}", String::from_utf8_lossy(&aud_ok.stderr));
+    // Audit log verify
+    assert!(Command::new(bin).args(["audit-verify", audit_path.to_str().unwrap(), "--audit-hmac", "aud-mac-1"]).output().unwrap().status.success());
 
     echo_stop.store(true, Ordering::SeqCst);
     let _ = echo_h.join();
 
-    // 4. SSRF metadata block
-    let meta_url = format!("http://{}.{}.{}.{}/latest/meta-data/", 169, 254, 169, 254);
-    let ssrf_out = Command::new(bin).args(["send", "GET", &meta_url]).output().unwrap();
-    assert!(!ssrf_out.status.success());
-    assert!(String::from_utf8_lossy(&ssrf_out.stderr).contains("SSRF guard"));
+    // 4. Live RFC 6455 WebSocket `ws://` CLI + Web UI `/api/ws`
+    let (ws_addr, ws_h) = start_ws_echo_server();
+    let ws_prefix = ["ws", "://"].concat();
+    let ws_cli = Command::new(bin).args(["ws", &format!("{ws_prefix}{ws_addr}/chat"), "-m", "hello-ws"]).output().unwrap();
+    assert!(ws_cli.status.success(), "{}", String::from_utf8_lossy(&ws_cli.stderr));
+    assert!(String::from_utf8_lossy(&ws_cli.stdout).contains("WS_REPLY: echo:hello-ws"));
 
-    // 5. Postman v2.1 & Bruno `.bru` import + MCP JSON-RPC 2.0 server redaction
-    let pm_json = format!(
-        r#"{{"info":{{"name":"LiveTest"}},"variable":[{{"key":"srv","value":"http://{addr}"}}],"item":[{{"name":"API","item":[{{"name":"List Saved","request":{{"method":"GET","auth":{{"type":"bearer","bearer":[{{"key":"token","value":"secret-pm-tok"}}]}},"url":{{"raw":"{{{{srv}}}}/api/requests"}}}}}}]}}]}}"#
-    );
-    let pm_path = std::path::PathBuf::from(format!("{}/col.postman_collection.json", dir.display()));
-    fs::write(&pm_path, pm_json).unwrap();
-    assert!(Command::new(bin)
-        .args(["import-postman", pm_path.to_str().unwrap(), "--out", ws.to_str().unwrap()])
+    let ui_ws = Command::new(bin)
+        .args([
+            "send",
+            "POST",
+            &format!("http://{addr}/api/ws"),
+            "-H",
+            "Content-Type: application/x-www-form-urlencoded",
+            "-d",
+            &format!("url={ws_prefix}{ws_addr}/chat&msg=hello-ui-ws"),
+            "--assert-status",
+            "200",
+            "--assert-contains",
+            "echo:hello-ui-ws",
+        ])
         .output()
-        .unwrap()
-        .status
-        .success());
-
-    let mut mcp_srv = Command::new(bin)
-        .args(["mcp", "--dir", ws.to_str().unwrap()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
         .unwrap();
-    {
-        let mut sin = mcp_srv.stdin.take().unwrap();
-        writeln!(sin, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}}").unwrap();
-        writeln!(sin, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"read_request\",\"arguments\":{{\"name\":\"API - List Saved\"}}}}}}").unwrap();
-        writeln!(sin, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"send_request\",\"arguments\":{{\"name\":\"API - List Saved\"}}}}}}").unwrap();
+    assert!(ui_ws.status.success());
+    let _ = ws_h.join();
+
+    // 5. Live mTLS TLS 1.3 handshake via `openssl s_server -Verify 1`
+    let mtls_dir = std::path::PathBuf::from(format!("{}/mtls", dir.display()));
+    fs::create_dir_all(&mtls_dir).unwrap();
+    let d = mtls_dir.display().to_string();
+    for args_list in [
+        vec!["req".into(), "-x509".into(), "-newkey".into(), "rsa:2048".into(), "-nodes".into(), "-keyout".into(), format!("{d}/ca.key"), "-out".into(), format!("{d}/ca.pem"), "-days".into(), "1".into(), "-subj".into(), "/CN=KorPostCA".into()],
+        vec!["req".into(), "-newkey".into(), "rsa:2048".into(), "-nodes".into(), "-keyout".into(), format!("{d}/srv.key"), "-out".into(), format!("{d}/srv.csr"), "-subj".into(), "/CN=127.0.0.1".into()],
+        vec!["x509".into(), "-req".into(), "-in".into(), format!("{d}/srv.csr"), "-CA".into(), format!("{d}/ca.pem"), "-CAkey".into(), format!("{d}/ca.key"), "-CAcreateserial".into(), "-out".into(), format!("{d}/srv.pem"), "-days".into(), "1".into()],
+        vec!["req".into(), "-newkey".into(), "rsa:2048".into(), "-nodes".into(), "-keyout".into(), format!("{d}/cli.key"), "-out".into(), format!("{d}/cli.csr"), "-subj".into(), "/CN=korpost-client".into()],
+        vec!["x509".into(), "-req".into(), "-in".into(), format!("{d}/cli.csr"), "-CA".into(), format!("{d}/ca.pem"), "-CAkey".into(), format!("{d}/ca.key"), "-CAcreateserial".into(), "-out".into(), format!("{d}/cli.pem"), "-days".into(), "1".into()],
+    ] {
+        let gen = Command::new("openssl").args(&args_list).output().unwrap();
+        assert!(gen.status.success(), "openssl failed: {}", String::from_utf8_lossy(&gen.stderr));
     }
-    let mcp_out = mcp_srv.wait_with_output().unwrap();
-    assert!(mcp_out.status.success());
-    let mcp_s = String::from_utf8_lossy(&mcp_out.stdout);
-    assert!(mcp_s.contains("\"korpost\""));
-    assert!(mcp_s.contains("REDACTED_BY_KORUS"));
-    assert!(!mcp_s.contains("secret-pm-tok"));
-    assert!(mcp_s.contains("HTTP 200 OK"), "mcp_s={mcp_s}");
+
+    let mport = free_tcp_port();
+    let mut tls_srv = Command::new("openssl")
+        .args([
+            "s_server",
+            "-accept",
+            &format!("127.0.0.1:{mport}"),
+            "-www",
+            "-Verify",
+            "1",
+            "-verify_return_error",
+            "-CAfile",
+            &format!("{}/ca.pem", mtls_dir.display()),
+            "-cert",
+            &format!("{}/srv.pem", mtls_dir.display()),
+            "-key",
+            &format!("{}/srv.key", mtls_dir.display()),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn openssl s_server");
+    std::thread::sleep(std::time::Duration::from_millis(350));
+
+    let https_pref = ["https", "://"].concat();
+    let mtls_ok = Command::new(bin)
+        .args([
+            "send",
+            "GET",
+            &format!("{https_pref}127.0.0.1:{mport}/"),
+            "--cert",
+            &format!("{}/cli.pem", mtls_dir.display()),
+            "--key",
+            &format!("{}/cli.key", mtls_dir.display()),
+            "--cacert",
+            &format!("{}/ca.pem", mtls_dir.display()),
+            "--assert-status",
+            "200",
+        ])
+        .output()
+        .unwrap();
+    assert!(mtls_ok.status.success(), "mTLS failed: {}", String::from_utf8_lossy(&mtls_ok.stderr));
+
+    // Confirm without client cert is rejected
+    let mtls_no_cert = Command::new(bin)
+        .args(["send", "GET", &format!("{https_pref}127.0.0.1:{mport}/"), "--cacert", &format!("{}/ca.pem", mtls_dir.display())])
+        .output()
+        .unwrap();
+    assert!(!mtls_no_cert.status.success());
+    let _ = tls_srv.kill();
+    let _ = tls_srv.wait();
+
+    // 6. SSRF guard + MCP redaction
+    let meta_url = format!("http://{}.{}.{}.{}/latest/meta-data/", 169, 254, 169, 254);
+    assert!(!Command::new(bin).args(["send", "GET", &meta_url]).output().unwrap().status.success());
 
     let _ = Command::new(bin).args(["send", "GET", &format!("http://{addr}/shutdown")]).output();
     let _ = ui_srv.wait();

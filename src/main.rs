@@ -1,4 +1,5 @@
 mod engine;
+mod pqc;
 mod security;
 
 use std::collections::BTreeMap;
@@ -7,26 +8,31 @@ use std::path::{Path, PathBuf};
 
 fn print_help() {
     println!(
-        "korpost {} — Enterprise Ultra-light API Client (Postman & Transfuse Alternative)
+        "korpost {} — Enterprise PQC API Client (Postman & Transfuse Alternative)
 
 USAGE:
   korpost <COMMAND> [ARGS]
 
 COMMANDS:
-  send <METHOD> <URL> [-H K:V] [-d BODY] [--env FILE.json] [--save NAME] [--dir WS]
+  send <METHOD> <URL> [-H K:V] [-d BODY] [-F K=V] [--out FILE] [--env FILE.json] [--save NAME] [--dir WS]
        [--basic USER:PASS] [--jwt-secret SEC] [--jwt-claims JSON] [--jwt-ttl SECS]
+       [--pq-jwt-seed SEED] [--pq-receipt-seed SEED]
        [--oauth-token-url URL --client-id ID --client-secret SEC] [--scope S]
        [--hmac-secret SEC] [--hmac-header X-Signature-256]
        [--cert PEM --key PEM --cacert CA] [--vault-key KEY] [--audit-log FILE] [--audit-hmac KEY]
        [--assert-status CODE] [--assert-contains STR]
-  run <NAME> [--dir WS] [--env FILE.json] [--basic ...] [--jwt-secret ...] [--oauth-token-url ...]
-       [--hmac-secret ...] [--cert ...] [--vault-key KEY] [--audit-log FILE] [--assert-status CODE] [--assert-contains STR]
+  run <NAME> [--dir WS] [--env FILE.json] [AUTH_FLAGS] [--out FILE] [--assert-status CODE] [--assert-contains STR]
+  run-all [--dir WS] [--prefix P] [--env FILE.json] [--vault-key KEY] [--extract VAR=JSON_PATH] [--cert PEM --key PEM --cacert CA] [--assert-status CODE] [--assert-contains STR]
+  ws <WS_URL> [-m MSG] [-H K:V]
   list [--dir WS]
   import-postman <FILE.json> [--out WS]
   import-bruno <PATH> [--out WS]
   jwt-mint <CLAIMS_JSON> --secret SEC [--ttl SECS]
   jwt-decode <TOKEN>
   jwt-verify <TOKEN> --secret SEC
+  pq-jwt-mint <CLAIMS_JSON> --seed SEED [--ttl SECS]
+  pq-jwt-verify <TOKEN> (--seed SEED | --pk-hex HEX)
+  receipt-verify <RECEIPT_JSON>
   oauth-token <TOKEN_URL> --client-id ID --client-secret SEC [--scope S] [--cert PEM --key PEM --cacert CA]
   vault-set <KEY> <VALUE> [--dir WS] [--vault-key KEY]
   vault-get <KEY> [--dir WS] [--vault-key KEY]
@@ -45,6 +51,8 @@ struct AuthOpts {
     jwt_secret: Option<String>,
     jwt_claims: String,
     jwt_ttl: u64,
+    pq_jwt_seed: Option<String>,
+    pq_receipt_seed: Option<String>,
     oauth_url: Option<String>,
     client_id: String,
     client_secret: String,
@@ -55,6 +63,7 @@ struct AuthOpts {
     vault_key: Option<String>,
     audit_log: Option<String>,
     audit_hmac: Option<String>,
+    out_file: Option<String>,
 }
 
 fn effective_vault_key(explicit: &Option<String>) -> String {
@@ -82,6 +91,16 @@ fn apply_enterprise_auth(
         };
         let ttl = if opts.jwt_ttl == 0 { 3600 } else { opts.jwt_ttl };
         let tok = security::jwt_mint(claims, sec, ttl)?;
+        headers.push(("Authorization".into(), format!("Bearer {tok}"), true));
+    }
+    if let Some(ref pseed) = opts.pq_jwt_seed {
+        let claims = if opts.jwt_claims.trim().is_empty() {
+            "{\"sub\":\"korpost-pqc\"}"
+        } else {
+            &opts.jwt_claims
+        };
+        let ttl = if opts.jwt_ttl == 0 { 3600 } else { opts.jwt_ttl };
+        let tok = pqc::pq_jwt_mint(claims, pseed, ttl)?;
         headers.push(("Authorization".into(), format!("Bearer {tok}"), true));
     }
     if let Some(ref token_url) = opts.oauth_url {
@@ -126,6 +145,16 @@ fn parse_auth_flag(args: &[String], i: &mut usize, opts: &mut AuthOpts) -> bool 
         }
         "--jwt-ttl" if *i + 1 < args.len() => {
             opts.jwt_ttl = args[*i + 1].parse().unwrap_or(3600);
+            *i += 2;
+            true
+        }
+        "--pq-jwt-seed" if *i + 1 < args.len() => {
+            opts.pq_jwt_seed = Some(args[*i + 1].clone());
+            *i += 2;
+            true
+        }
+        "--pq-receipt-seed" if *i + 1 < args.len() => {
+            opts.pq_receipt_seed = Some(args[*i + 1].clone());
             *i += 2;
             true
         }
@@ -189,6 +218,11 @@ fn parse_auth_flag(args: &[String], i: &mut usize, opts: &mut AuthOpts) -> bool 
             *i += 2;
             true
         }
+        "--out" if *i + 1 < args.len() => {
+            opts.out_file = Some(args[*i + 1].clone());
+            *i += 2;
+            true
+        }
         _ => false,
     }
 }
@@ -206,6 +240,12 @@ fn execute_and_report(
     let tls_arg = if has_tls { Some(&opts.tls) } else { None };
     match engine::send_http_request_with_tls(method, url, headers, body, tls_arg) {
         Ok(resp) => {
+            if let Some(ref outp) = opts.out_file {
+                if let Err(e) = fs::write(outp, &resp.raw_bytes) {
+                    eprintln!("failed writing `--out {outp}`: {e}");
+                    return 1;
+                }
+            }
             if let Some(ref alog) = opts.audit_log {
                 if let Err(e) = security::append_audit_entry(
                     Path::new(alog),
@@ -224,6 +264,15 @@ fn execute_and_report(
                 "HTTP {} {} | {} ms | {} bytes\n{}",
                 resp.status, resp.status_text, resp.elapsed_ms, resp.size_bytes, resp.pretty_body
             );
+            if let Some(ref pseed) = opts.pq_receipt_seed {
+                match pqc::pq_receipt_issue(pseed, method, url, resp.status, &resp.body) {
+                    Ok(r) => println!("PQ_RECEIPT={r}"),
+                    Err(e) => {
+                        eprintln!("pq receipt error: {e}");
+                        return 1;
+                    }
+                }
+            }
             if let Some(code) = exp_status {
                 if let Err(e) = engine::assert_response(&resp, code, exp_sub) {
                     eprintln!("{e}");
@@ -256,6 +305,7 @@ fn run_cli(args: &[String]) -> i32 {
             let mut url = args[2].clone();
             let mut headers: Vec<(String, String, bool)> = Vec::new();
             let mut body = String::new();
+            let mut form_fields: Vec<(String, String)> = Vec::new();
             let mut env_file: Option<String> = None;
             let mut save_name: Option<String> = None;
             let mut ws_dir = ".korpost".to_string();
@@ -277,6 +327,12 @@ fn run_cli(args: &[String]) -> i32 {
                     }
                     "-d" | "--data" | "--body" if i + 1 < args.len() => {
                         body = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "-F" | "--form" if i + 1 < args.len() => {
+                        if let Some((k, v)) = args[i + 1].split_once('=') {
+                            form_fields.push((k.trim().to_string(), v.to_string()));
+                        }
                         i += 2;
                     }
                     "--env" if i + 1 < args.len() => {
@@ -326,6 +382,18 @@ fn run_cli(args: &[String]) -> i32 {
             body = engine::resolve_env_vars_full(&body, &env_map, &vmap);
             for (_, v, _) in &mut headers {
                 *v = engine::resolve_env_vars_full(v, &env_map, &vmap);
+            }
+            if !form_fields.is_empty() {
+                match engine::build_multipart_body(&form_fields) {
+                    Ok((ct, mbody)) => {
+                        headers.push(("Content-Type".into(), ct, true));
+                        body = mbody;
+                    }
+                    Err(e) => {
+                        eprintln!("multipart error: {e}");
+                        return 1;
+                    }
+                }
             }
             if let Some(ref sname) = save_name {
                 let saved = engine::SavedHttpRequest {
@@ -420,6 +488,112 @@ fn run_cli(args: &[String]) -> i32 {
             }
             execute_and_report(&req.method, &req.url, &req.headers, &req.body, &opts, exp_status, &exp_sub)
         }
+        "run-all" => {
+            let mut ws_dir = ".korpost".to_string();
+            let mut prefix = String::new();
+            let mut env_file: Option<String> = None;
+            let mut exp_status: Option<u16> = None;
+            let mut exp_sub = String::new();
+            let mut extract_rules: Vec<(String, String)> = Vec::new();
+            let mut opts = AuthOpts::default();
+            let mut i = 1;
+            while i < args.len() {
+                if parse_auth_flag(args, &mut i, &mut opts) {
+                    continue;
+                }
+                match args[i].as_str() {
+                    "--dir" if i + 1 < args.len() => { ws_dir = args[i + 1].clone(); i += 2; }
+                    "--prefix" if i + 1 < args.len() => { prefix = args[i + 1].clone(); i += 2; }
+                    "--env" if i + 1 < args.len() => { env_file = Some(args[i + 1].clone()); i += 2; }
+                    "--extract" if i + 1 < args.len() => {
+                        if let Some((var, path)) = args[i + 1].split_once('=') {
+                            extract_rules.push((var.trim().to_string(), path.trim().to_string()));
+                        }
+                        i += 2;
+                    }
+                    "--assert-status" if i + 1 < args.len() => { exp_status = args[i + 1].parse().ok(); i += 2; }
+                    "--assert-contains" if i + 1 < args.len() => { exp_sub = args[i + 1].clone(); i += 2; }
+                    other => { eprintln!("unknown `run-all` flag `{other}`"); return 1; }
+                }
+            }
+            let mut env_map = if let Some(ref ef) = env_file {
+                fs::read_to_string(ef).map(|r| engine::parse_env_json(&r)).unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
+            let vkey = effective_vault_key(&opts.vault_key);
+            let vmap = if vkey.is_empty() {
+                BTreeMap::new()
+            } else {
+                security::vault_load_map(Path::new(&ws_dir), &vkey).unwrap_or_default()
+            };
+            let has_tls = opts.tls.cert_path.is_some() || opts.tls.key_path.is_some() || opts.tls.ca_path.is_some();
+            let tls_arg = if has_tls { Some(&opts.tls) } else { None };
+            match engine::run_all_requests(
+                Path::new(&ws_dir),
+                &prefix,
+                &mut env_map,
+                &vmap,
+                &extract_rules,
+                exp_status,
+                &exp_sub,
+                tls_arg,
+            ) {
+                Ok(entries) => {
+                    let mut failed = 0usize;
+                    for e in &entries {
+                        if !e.ok {
+                            failed += 1;
+                        }
+                        println!(
+                            "{} | {} | {} ms | {}",
+                            if e.ok { "PASS" } else { "FAIL" },
+                            e.name,
+                            e.ms,
+                            e.detail
+                        );
+                    }
+                    println!("Suite Summary: {}/{} passed", entries.len() - failed, entries.len());
+                    if failed == 0 { 0 } else { 2 }
+                }
+                Err(e) => {
+                    eprintln!("run-all error: {e}");
+                    1
+                }
+            }
+        }
+        "ws" => {
+            if args.len() < 2 {
+                eprintln!("usage: korpost ws <WS_URL> [-m MSG] [-H K:V]");
+                return 1;
+            }
+            let url = &args[1];
+            let mut msg = "ping".to_string();
+            let mut headers = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-m" | "--message" if i + 1 < args.len() => { msg = args[i + 1].clone(); i += 2; }
+                    "-H" | "--header" if i + 1 < args.len() => {
+                        if let Some((k, v)) = args[i + 1].split_once(':') {
+                            headers.push((k.trim().to_string(), v.trim().to_string(), true));
+                        }
+                        i += 2;
+                    }
+                    other => { eprintln!("unknown `ws` flag `{other}`"); return 1; }
+                }
+            }
+            match engine::ws_send_and_recv(url, &msg, &headers) {
+                Ok(reply) => {
+                    println!("WS_REPLY: {reply}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ws error: {e}");
+                    1
+                }
+            }
+        }
         "list" => {
             let mut ws_dir = ".korpost".to_string();
             let mut i = 1;
@@ -509,18 +683,9 @@ fn run_cli(args: &[String]) -> i32 {
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--secret" if i + 1 < args.len() => {
-                        secret = args[i + 1].clone();
-                        i += 2;
-                    }
-                    "--ttl" if i + 1 < args.len() => {
-                        ttl = args[i + 1].parse().unwrap_or(3600);
-                        i += 2;
-                    }
-                    other => {
-                        eprintln!("unknown flag `{other}`");
-                        return 1;
-                    }
+                    "--secret" if i + 1 < args.len() => { secret = args[i + 1].clone(); i += 2; }
+                    "--ttl" if i + 1 < args.len() => { ttl = args[i + 1].parse().unwrap_or(3600); i += 2; }
+                    other => { eprintln!("unknown flag `{other}`"); return 1; }
                 }
             }
             if secret.is_empty() {
@@ -528,14 +693,8 @@ fn run_cli(args: &[String]) -> i32 {
                 return 1;
             }
             match security::jwt_mint(claims, &secret, ttl) {
-                Ok(t) => {
-                    println!("{t}");
-                    0
-                }
-                Err(e) => {
-                    eprintln!("jwt-mint failed: {e}");
-                    1
-                }
+                Ok(t) => { println!("{t}"); 0 }
+                Err(e) => { eprintln!("jwt-mint failed: {e}"); 1 }
             }
         }
         "jwt-decode" => {
@@ -548,10 +707,7 @@ fn run_cli(args: &[String]) -> i32 {
                     println!("HEADER:\n{}\nPAYLOAD:\n{}", engine::pretty_json(&d.header_json), engine::pretty_json(&d.payload_json));
                     0
                 }
-                Err(e) => {
-                    eprintln!("jwt-decode failed: {e}");
-                    1
-                }
+                Err(e) => { eprintln!("jwt-decode failed: {e}"); 1 }
             }
         }
         "jwt-verify" => {
@@ -575,10 +731,65 @@ fn run_cli(args: &[String]) -> i32 {
                     println!("VALID JWT HS256\n{}", engine::pretty_json(&d.payload_json));
                     0
                 }
-                Err(e) => {
-                    eprintln!("jwt-verify failed: {e}");
-                    2
+                Err(e) => { eprintln!("jwt-verify failed: {e}"); 2 }
+            }
+        }
+        "pq-jwt-mint" => {
+            if args.len() < 2 {
+                eprintln!("usage: korpost pq-jwt-mint <CLAIMS_JSON> --seed SEED [--ttl SECS]");
+                return 1;
+            }
+            let claims = &args[1];
+            let mut seed = String::new();
+            let mut ttl = 3600u64;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--seed" if i + 1 < args.len() => { seed = args[i + 1].clone(); i += 2; }
+                    "--ttl" if i + 1 < args.len() => { ttl = args[i + 1].parse().unwrap_or(3600); i += 2; }
+                    other => { eprintln!("unknown flag `{other}`"); return 1; }
                 }
+            }
+            match pqc::pq_jwt_mint(claims, &seed, ttl) {
+                Ok(t) => { println!("{t}"); 0 }
+                Err(e) => { eprintln!("pq-jwt-mint failed: {e}"); 1 }
+            }
+        }
+        "pq-jwt-verify" => {
+            if args.len() < 2 {
+                eprintln!("usage: korpost pq-jwt-verify <TOKEN> (--seed SEED | --pk-hex HEX)");
+                return 1;
+            }
+            let tok = &args[1];
+            let mut seed: Option<String> = None;
+            let mut pk_hex: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--seed" if i + 1 < args.len() => { seed = Some(args[i + 1].clone()); i += 2; }
+                    "--pk-hex" if i + 1 < args.len() => { pk_hex = Some(args[i + 1].clone()); i += 2; }
+                    _ => { i += 1; }
+                }
+            }
+            match pqc::pq_jwt_verify(tok, seed.as_deref(), pk_hex.as_deref(), security::now_unix_secs()) {
+                Ok(payload) => {
+                    println!("VALID PQ-JWT FIPS-204 ML-DSA-65\n{}", engine::pretty_json(&payload));
+                    0
+                }
+                Err(e) => { eprintln!("pq-jwt-verify failed: {e}"); 2 }
+            }
+        }
+        "receipt-verify" => {
+            if args.len() < 2 {
+                eprintln!("usage: korpost receipt-verify <RECEIPT_JSON>");
+                return 1;
+            }
+            match pqc::pq_receipt_verify(&args[1]) {
+                Ok(msg) => {
+                    println!("VALID FIPS-204 RECEIPT: {msg}");
+                    0
+                }
+                Err(e) => { eprintln!("receipt-verify failed: {e}"); 2 }
             }
         }
         "oauth-token" => {
@@ -596,14 +807,8 @@ fn run_cli(args: &[String]) -> i32 {
                 i += 1;
             }
             match engine::fetch_oauth2_client_credentials(url, &opts.client_id, &opts.client_secret, &opts.scope, Some(&opts.tls)) {
-                Ok(tok) => {
-                    println!("{tok}");
-                    0
-                }
-                Err(e) => {
-                    eprintln!("oauth-token failed: {e}");
-                    1
-                }
+                Ok(tok) => { println!("{tok}"); 0 }
+                Err(e) => { eprintln!("oauth-token failed: {e}"); 1 }
             }
         }
         "vault-set" => {
@@ -625,14 +830,8 @@ fn run_cli(args: &[String]) -> i32 {
             }
             let master = effective_vault_key(&vkey);
             match security::vault_set(Path::new(&ws_dir), k, v, &master) {
-                Ok(()) => {
-                    println!("Stored encrypted secret `{k}` in `{ws_dir}/.korpost.vault`");
-                    0
-                }
-                Err(e) => {
-                    eprintln!("vault-set failed: {e}");
-                    1
-                }
+                Ok(()) => { println!("Stored encrypted secret `{k}` in `{ws_dir}/.korpost.vault`"); 0 }
+                Err(e) => { eprintln!("vault-set failed: {e}"); 1 }
             }
         }
         "vault-get" => {
@@ -694,26 +893,15 @@ fn run_cli(args: &[String]) -> i32 {
                 }
             }
             match security::verify_audit_log(Path::new(f), hkey.as_deref()) {
-                Ok(n) => {
-                    println!("AUDIT CHAIN VALID ({n} entries verified)");
-                    0
-                }
-                Err(e) => {
-                    eprintln!("AUDIT VERIFY FAILED: {e}");
-                    2
-                }
+                Ok(n) => { println!("AUDIT CHAIN VALID ({n} entries verified)"); 0 }
+                Err(e) => { eprintln!("AUDIT VERIFY FAILED: {e}"); 2 }
             }
         }
         "mcp" => {
             let mut ws_dir = ".korpost".to_string();
             let mut i = 1;
             while i < args.len() {
-                if args[i] == "--dir" && i + 1 < args.len() {
-                    ws_dir = args[i + 1].clone();
-                    i += 2;
-                } else {
-                    i += 1;
-                }
+                if args[i] == "--dir" && i + 1 < args.len() { ws_dir = args[i + 1].clone(); i += 2; } else { i += 1; }
             }
             engine::serve_postman_mcp_stdio(Path::new(&ws_dir))
         }
@@ -725,34 +913,16 @@ fn run_cli(args: &[String]) -> i32 {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--dir" if i + 1 < args.len() => {
-                        ws_dir = args[i + 1].clone();
-                        i += 2;
-                    }
-                    "--listen" if i + 1 < args.len() => {
-                        listen = args[i + 1].clone();
-                        i += 2;
-                    }
-                    "--vault-key" if i + 1 < args.len() => {
-                        vkey = Some(args[i + 1].clone());
-                        i += 2;
-                    }
-                    "--audit-log" if i + 1 < args.len() => {
-                        audit_log = Some(PathBuf::from(&args[i + 1]));
-                        i += 2;
-                    }
-                    other => {
-                        eprintln!("unknown `korpost ui` flag `{other}`");
-                        return 1;
-                    }
+                    "--dir" if i + 1 < args.len() => { ws_dir = args[i + 1].clone(); i += 2; }
+                    "--listen" if i + 1 < args.len() => { listen = args[i + 1].clone(); i += 2; }
+                    "--vault-key" if i + 1 < args.len() => { vkey = Some(args[i + 1].clone()); i += 2; }
+                    "--audit-log" if i + 1 < args.len() => { audit_log = Some(PathBuf::from(&args[i + 1])); i += 2; }
+                    other => { eprintln!("unknown `korpost ui` flag `{other}`"); return 1; }
                 }
             }
             match engine::serve_postman_ui_with_security(Path::new(&ws_dir), &listen, vkey, audit_log, None) {
                 Ok(()) => 0,
-                Err(e) => {
-                    eprintln!("ui error: {e}");
-                    1
-                }
+                Err(e) => { eprintln!("ui error: {e}"); 1 }
             }
         }
         "--version" | "-V" | "version" => {

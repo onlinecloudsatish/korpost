@@ -1,30 +1,101 @@
-// KorPost — Ultra-light Postman & Transfuse Alternative written in Korus (.kor)
-// Run via:  korus run app/korpost.kor
-// Test via: korus test app/korpost.kor
-// Build:    korus compile app/korpost.kor --out korpost-kor
+// KorPost — Enterprise Post-Quantum API Client Application in Korus (.kor)
+// Run:     korus run app/korpost.kor
+// Test:    korus test app/korpost.kor
+// Eval:    korus eval app/korpost.kor
+// Compile: korus compile app/korpost.kor --out korpost-agent
 
-fn format_endpoint(raw_url: Str, env_json: Str) -> Str {
-    Postman.env_resolve(raw_url, env_json)
+protocol ApiPipeline {
+    AuthAgent -> RunnerAgent : Str
+    RunnerAgent -> PqcSignerAgent : Str
 }
 
-workflow main() -> Str needs { Trace } {
-    let env = "{\"base\":\"http://127.0.0.1:8080\",\"ver\":\"v1\"}"
-    let target = format_endpoint("{{base}}/{{ver}}/health", env)
-    assert target == "http://127.0.0.1:8080/v1/health"
-
-    let pretty = Postman.pretty_json("{\"service\":\"KorPost\",\"status\":\"ready\"}")
-    assert contains(pretty, "\n  \"service\": \"KorPost\"")
-    "KorPost Ready -> " + target
+agent AuthAgent {
+    model: "deterministic"
+    needs { Llm }
+    allows { max_turns: 4, max_tokens: 2048 }
+    on ask(raw_url: Str) -> Str {
+        let env = "{\"host\":\"api.korus.dev\",\"ver\":\"v2\"}"
+        Postman.env_resolve(raw_url, env)
+    }
 }
 
-test "korpost env resolution, json formatting, assertions, and secret leak guard" {
-    let env = "{\"host\":\"api.korus.dev\",\"ver\":\"v2\"}"
-    assert Postman.env_resolve("https://{{host}}/{{ver}}/ping", env) == "https://api.korus.dev/v2/ping"
-    let p = Postman.pretty_json("{\"ok\":true,\"items\":[1,2]}")
-    assert contains(p, "\"ok\": true")
+agent RunnerAgent {
+    model: "deterministic"
+    needs { Llm }
+    allows { max_turns: 4, max_tokens: 2048 }
+    on ask(payload: Str) -> Str {
+        Postman.pretty_json(payload)
+    }
+}
+
+agent PqcSignerAgent {
+    model: "deterministic"
+    needs { Llm }
+    allows { max_turns: 4, max_tokens: 2048 }
+    on ask(digest_msg: Str) -> Str {
+        let pk = MlDsa65.keygen_pk("korpost-fips204-seed")
+        let sk = MlDsa65.keygen_sk("korpost-fips204-seed")
+        let rcpt = Receipt.issue(sk, "korpost-api-runner", digest_msg, "PASS", 64)
+        assert Receipt.verify(pk, rcpt)
+        rcpt
+    }
+}
+
+fn check_sla_bounds(timeout_ms: Int) -> Bool {
+    require timeout_ms >= 100 && timeout_ms <= 30000, "SLA out of bounds"
+    Verify.prove(timeout_ms >= 100 && timeout_ms <= 30000)
+}
+
+workflow main() -> Str needs { Llm, Trace } {
+    assert check_sla_bounds(5000)
+    let policy_hash = Policy.lock("ssrf-block;redact-mcp;pqc-receipt;vault-aead")
+    assert Policy.verify("ssrf-block;redact-mcp;pqc-receipt;vault-aead", policy_hash)
+
+    assert Protocol.check_acyclic("ApiPipeline")
+    let sid = Protocol.begin("ApiPipeline")
+    assert Protocol.advance(sid, "AuthAgent", "RunnerAgent")
+    assert Protocol.advance(sid, "RunnerAgent", "PqcSignerAgent")
+
+    let a_auth = spawn AuthAgent
+    let a_run = spawn RunnerAgent
+    let a_pqc = spawn PqcSignerAgent
+
+    let target = ask a_auth <- "https://{{host}}/{{ver}}/orders"
+    assert target == "https://api.korus.dev/v2/orders"
+
+    let formatted = ask a_run <- "{\"service\":\"KorPost\",\"pqc\":\"MlDsa65\"}"
+    assert contains(formatted, "\"service\": \"KorPost\"")
+
+    let scrubbed = Security.scrub_pii("Authorization: sk-987654 for ops@korus.dev")
+    assert contains(scrubbed, "[TOKEN_REDACTED]")
+    assert contains(scrubbed, "[EMAIL_REDACTED]")
+
+    let receipt = ask a_pqc <- "GET ${target} -> 200 OK"
+    assert contains(receipt, "mldsa65")
+
+    Trace.emit("korpost_workflow_done", "${target}:${policy_hash}")
+    assert Trace.verify_chain()
+    assert len(Trace.root_hash()) == 64
+
+    "KorPost (.kor) Ready -> " + target
+}
+
+test "korpost multi-agent orchestration, env resolution, assertions, and FIPS 204 receipt" {
+    let resolved = Postman.env_resolve("https://{{host}}/{{ver}}/ping", "{\"host\":\"api.korus.dev\",\"ver\":\"v2\"}")
+    assert resolved == "https://api.korus.dev/v2/ping"
+
+    let pretty = Postman.pretty_json("{\"ok\":true,\"items\":[1,2]}")
+    assert contains(pretty, "\"ok\": true")
 
     let fake_resp = "STATUS=200|MS=3|BYTES=11\n{\"ok\":true}"
     assert Postman.assert_status(fake_resp, 200, "\"ok\":true")
     assert !Postman.assert_status(fake_resp, 404, "")
     assert !Postman.assert_status(fake_resp, 200, "missing")
+
+    let pk = MlDsa65.keygen_pk("korpost-fips204-seed")
+    let sk = MlDsa65.keygen_sk("korpost-fips204-seed")
+    let sig = MlDsa65.sign(sk, "POST /v1/orders 201", "det-rnd")
+    assert MlDsa65.verify(pk, "POST /v1/orders 201", sig)
+    assert !MlDsa65.verify(pk, "POST /v1/orders tampered", sig)
+    assert check_sla_bounds(1500)
 }
